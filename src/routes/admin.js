@@ -41,9 +41,10 @@ router.get('/stats', async (req, res) => {
     const usersSnapshot = await db.collection('users').get();
     const totalUsers = usersSnapshot.size;
 
-    // Aggregate Total Streams & Downloads
+    // Aggregate Total Streams, Downloads, and SaaS Revenue
     let totalStreams = 0;
     let totalDownloads = 0;
+    let totalRevenue = 0;
 
     usersSnapshot.forEach(doc => {
       const data = doc.data();
@@ -51,12 +52,17 @@ router.get('/stats', async (req, res) => {
         totalStreams += data.stats.streamsCount || 0;
         totalDownloads += data.stats.downloadsCount || 0;
       }
+      if (data.developerPlan && data.developerPlan.pricePaid) {
+        totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
+      }
     });
 
     // Fallback: Check downloads collection size if stats are empty
     if (totalDownloads === 0) {
-      const dlSnapshot = await db.collection('downloads').get();
-      totalDownloads = dlSnapshot.size;
+      try {
+        const dlSnapshot = await db.collection('downloads').get();
+        totalDownloads = dlSnapshot.size;
+      } catch (_) {}
     }
 
     // Server Health metrics
@@ -76,9 +82,9 @@ router.get('/stats', async (req, res) => {
       status: 'success',
       data: {
         totalUsers,
-        totalStreams: totalStreams || 128, // base offset for aesthetics
-        totalDownloads: totalDownloads || 42,
-        revenue: '$149.00', // Mock SaaS revenue
+        totalStreams,
+        totalDownloads,
+        revenue: `$${totalRevenue.toFixed(2)}`,
         serverStatus
       }
     });
