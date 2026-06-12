@@ -263,6 +263,8 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       dlink: file.dlink,
       shortUrl: shorturl,
       fs_id: file.fs_id || file.fid || "",
+      uk: apiData.uk || "",
+      shareid: apiData.shareid || "",
       jsToken,
       logid
     };
@@ -323,6 +325,8 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         dlink: file.dlink,
         shortUrl: shorturl,
         fs_id: file.fs_id || file.fid || "",
+        uk: upstream.uk || "",
+        shareid: upstream.shareid || "",
         jsToken: "",
         logid: ""
       };
@@ -365,8 +369,15 @@ function decryptStreamToken(token) {
 /**
  * Builds a secure streaming proxy URL.
  */
-function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
-  const tokenPayload = JSON.stringify({ dlink, ndus });
+function buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id) {
+  const tokenPayload = JSON.stringify({ 
+    dlink, 
+    ndus,
+    shortUrl: shortUrl || '',
+    uk: uk || '',
+    shareid: shareid || '',
+    fs_id: fs_id || ''
+  });
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
     .replace(/[^\w\s\-\.]/g, '') // remove special chars

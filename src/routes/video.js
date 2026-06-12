@@ -26,6 +26,24 @@ const httpAgent = new http.Agent({
   keepAliveMsecs: 5000
 });
 
+/**
+ * Helper to build dynamic HLS and original qualities URLs map
+ */
+function getQualitiesMap(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id) {
+  const original = buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id);
+  const buildHlsUrl = (quality) => {
+    return original.includes('?') 
+      ? `${original}&quality=${quality}` 
+      : `${original}?quality=${quality}`;
+  };
+  return {
+    'Original': original,
+    '1080p': buildHlsUrl('1080'),
+    '720p': buildHlsUrl('720'),
+    '480p': buildHlsUrl('480')
+  };
+}
+
 // Default system cookie — loaded from live Firestore config or env fallback
 const DEFAULT_NDUS = process.env.TERABOX_NDUS_COOKIE || '';
 
@@ -58,7 +76,17 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
+    const proxyStreamUrl = buildProxyStreamUrl(
+      protocol,
+      host,
+      parsedData.dlink,
+      activeNdus,
+      parsedData.title,
+      parsedData.shortUrl,
+      parsedData.uk,
+      parsedData.shareid,
+      parsedData.fs_id
+    );
 
     // Prepare Firestore Cache Object
     const videoCache = {
@@ -70,6 +98,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       thumbnail: parsedData.thumbnail,
       streamUrl: proxyStreamUrl,
       dlink: parsedData.dlink,
+      uk: parsedData.uk || "",
+      shareid: parsedData.shareid || "",
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -87,6 +117,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       await videoRef.update({
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
+        uk: parsedData.uk || "",
+        shareid: parsedData.shareid || "",
         parsedAt: new Date()
       });
     }
@@ -99,7 +131,18 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         size: parsedData.size,
         thumbnail: parsedData.thumbnail,
         streamUrl: proxyStreamUrl,
-        dlink: parsedData.dlink
+        dlink: parsedData.dlink,
+        qualities: getQualitiesMap(
+          protocol,
+          host,
+          parsedData.dlink,
+          activeNdus,
+          parsedData.title,
+          parsedData.shortUrl,
+          parsedData.uk,
+          parsedData.shareid,
+          parsedData.fs_id
+        )
       }
     });
   } catch (error) {
@@ -451,11 +494,23 @@ router.get('/details', checkAuth(false), async (req, res) => {
         
         const host = req.get('host');
         const protocol = req.protocol;
-        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeNdus, freshParsed.title);
+        const proxyStreamUrl = buildProxyStreamUrl(
+          protocol,
+          host,
+          freshParsed.dlink,
+          activeNdus,
+          freshParsed.title,
+          freshParsed.shortUrl,
+          freshParsed.uk,
+          freshParsed.shareid,
+          freshParsed.fs_id
+        );
 
         const updatedFields = {
           dlink: freshParsed.dlink,
           streamUrl: proxyStreamUrl,
+          uk: freshParsed.uk || "",
+          shareid: freshParsed.shareid || "",
           parsedAt: new Date()
         };
 
@@ -472,7 +527,28 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const host = req.get('host');
     const protocol = req.protocol;
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
-    videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+    videoData.streamUrl = buildProxyStreamUrl(
+      protocol,
+      host,
+      videoData.dlink,
+      activeNdus,
+      videoData.title,
+      videoData.shortUrl,
+      videoData.uk,
+      videoData.shareid,
+      videoData.fs_id
+    );
+    videoData.qualities = getQualitiesMap(
+      protocol,
+      host,
+      videoData.dlink,
+      activeNdus,
+      videoData.title,
+      videoData.shortUrl,
+      videoData.uk,
+      videoData.shareid,
+      videoData.fs_id
+    );
 
     res.json({ status: 'success', data: videoData });
   } catch (error) {
@@ -517,7 +593,8 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
     list = list.map(v => ({
       ...v,
-      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
+      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id),
+      qualities: getQualitiesMap(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id)
     }));
 
     res.json({ status: 'success', data: list });
