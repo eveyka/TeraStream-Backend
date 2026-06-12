@@ -126,8 +126,15 @@ export default {
           });
         }
         try {
+          // Extract sign and timestamp (dstime) from dlink to bypass TeraBox "invalid timestamp" (errno 2) checks
+          const dlinkUrl = new URL(dlink);
+          const sign = dlinkUrl.searchParams.get("sign") || "";
+          const timestamp = dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
+
           const type = `M3U8_AUTO_${quality}`;
-          const streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
+          let streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
+          if (sign) streamingApiUrl += `&sign=${encodeURIComponent(sign)}`;
+          if (timestamp) streamingApiUrl += `&timestamp=${timestamp}`;
           
           const headers = new Headers();
           headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
