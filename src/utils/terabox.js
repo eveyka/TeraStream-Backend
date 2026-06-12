@@ -118,11 +118,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
     const fullToken = extractFullToken(shareUrl) || shorturl;
     const parsedShare = new URL(shareUrl);
     const host = parsedShare.host || 'www.terabox.app';
-    let tokenForUrl = fullToken;
-    if (tokenForUrl && !tokenForUrl.startsWith("1")) {
-      tokenForUrl = "1" + tokenForUrl;
-    }
-    let currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${tokenForUrl}`;
+    let currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${fullToken}`;
     let redirectCount = 0;
     let lastHtml = "";
     let lastResponseUrl = currentUrl;
@@ -174,11 +170,9 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       }
     }
 
-    // Extract jsToken, logid, sign and timestamp from page html
+    // Extract jsToken and logid from page html
     let jsToken = "";
     let logid = "";
-    let sign = "";
-    let timestamp = "";
 
     if (lastHtml) {
       jsToken = findBetween(lastHtml, "fn%28%22", "%22%29") || findBetween(lastHtml, 'fn("', '")') || "";
@@ -193,13 +187,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         if (logidMatch) logid = logidMatch[1];
       }
 
-      const signMatch = lastHtml.match(/"sign"\s*:\s*"([^"]+)"/) || lastHtml.match(/sign\s*=\s*['"]([^'"]+)['"]/);
-      if (signMatch) sign = signMatch[1];
-
-      const tsMatch = lastHtml.match(/"timestamp"\s*:\s*([0-9]+)/) || lastHtml.match(/timestamp\s*=\s*([0-9]+)/);
-      if (tsMatch) timestamp = tsMatch[1];
-
-      console.log(`[Parser] Extracted jsToken: ${jsToken ? 'YES' : 'NO'}, dp-logid: ${logid || 'NONE'}, sign: ${sign ? 'YES' : 'NO'}, timestamp: ${timestamp || 'NONE'}`);
+      console.log(`[Parser] Extracted jsToken: ${jsToken ? 'YES' : 'NO'}, dp-logid: ${logid || 'NONE'}`);
     }
 
     // Query TeraBox share API list matching the final redirect origin domain scope
@@ -275,11 +263,6 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       dlink: file.dlink,
       shortUrl: shorturl,
       fs_id: file.fs_id || file.fid || "",
-      uk: apiData.uk || "",
-      shareid: apiData.shareid || "",
-      sign: sign || "",
-      timestamp: timestamp || "",
-      randsk: cookieJar.bdshare_randsk || "",
       jsToken,
       logid
     };
@@ -333,15 +316,6 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       }
       
       console.log(`[Parser] Successfully parsed using Cloudflare Worker proxy.`);
-      // Extract sign and timestamp from proxy dlink if we cannot scrape the HTML page
-      let proxySign = "";
-      let proxyTimestamp = "";
-      try {
-        const dlinkUrl = new URL(file.dlink);
-        proxySign = dlinkUrl.searchParams.get("sign") || "";
-        proxyTimestamp = dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
-      } catch (_) {}
-
       return {
         title: file.server_filename || "Unknown Video.mp4",
         size: sizeText,
@@ -349,11 +323,6 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         dlink: file.dlink,
         shortUrl: shorturl,
         fs_id: file.fs_id || file.fid || "",
-        uk: upstream.uk || "",
-        shareid: upstream.shareid || "",
-        sign: proxySign,
-        timestamp: proxyTimestamp,
-        randsk: decodeURIComponent(upstream.randsk || ""),
         jsToken: "",
         logid: ""
       };
@@ -396,18 +365,8 @@ function decryptStreamToken(token) {
 /**
  * Builds a secure streaming proxy URL.
  */
-function buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp, randsk) {
-  const tokenPayload = JSON.stringify({ 
-    dlink, 
-    ndus,
-    shortUrl: shortUrl || '',
-    uk: uk || '',
-    shareid: shareid || '',
-    fs_id: fs_id || '',
-    sign: sign || '',
-    timestamp: timestamp || '',
-    randsk: randsk || ''
-  });
+function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
+  const tokenPayload = JSON.stringify({ dlink, ndus });
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
     .replace(/[^\w\s\-\.]/g, '') // remove special chars

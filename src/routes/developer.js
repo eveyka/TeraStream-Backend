@@ -88,58 +88,27 @@ router.get('/profile', checkAuth(true), async (req, res) => {
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
- 
-/**
- * Helper to build dynamic HLS and original qualities URLs map
- */
-function getQualitiesMap(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp, randsk) {
-  const original = buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp, randsk);
-  const buildHlsUrl = (quality) => {
-    return original.includes('?') 
-      ? `${original}&quality=${quality}` 
-      : `${original}?quality=${quality}`;
-  };
-  return {
-    'Original': original,
-    '1080p': buildHlsUrl('1080'),
-    '720p': buildHlsUrl('720'),
-    '480p': buildHlsUrl('480')
-  };
-}
 
 // 3. GET /api/developer/parse
 // Third-party API endpoint to parse TeraBox links using an API Key
 router.get('/parse', checkApiKey, async (req, res) => {
   const { url } = req.query;
- 
+
   if (!url) {
     return res.status(400).json({ status: 'error', message: 'Url query parameter is required.' });
   }
- 
+
   const activeNdus = process.env.TERABOX_NDUS_COOKIE || '';
- 
+
   try {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
- 
+
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = buildProxyStreamUrl(
-      protocol,
-      host,
-      parsedData.dlink,
-      activeNdus,
-      parsedData.title,
-      parsedData.shortUrl,
-      parsedData.uk,
-      parsedData.shareid,
-      parsedData.fs_id,
-      parsedData.sign,
-      parsedData.timestamp,
-      parsedData.randsk
-    );
- 
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
+
     // Prepare Firestore Cache Object
     const videoCache = {
       id: videoId,
@@ -150,18 +119,13 @@ router.get('/parse', checkApiKey, async (req, res) => {
       thumbnail: parsedData.thumbnail,
       streamUrl: proxyStreamUrl,
       dlink: parsedData.dlink,
-      uk: parsedData.uk || "",
-      shareid: parsedData.shareid || "",
-      sign: parsedData.sign || "",
-      timestamp: parsedData.timestamp || "",
-      randsk: parsedData.randsk || "",
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
       likesCount: 0,
       isFeatured: false
     };
- 
+
     // Cache to Firestore, only insert if not exists to avoid overwriting view counts
     const videoRef = db.collection('videos').doc(videoId);
     const doc = await videoRef.get();
@@ -171,15 +135,10 @@ router.get('/parse', checkApiKey, async (req, res) => {
       await videoRef.update({
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
-        uk: parsedData.uk || "",
-        shareid: parsedData.shareid || "",
-        sign: parsedData.sign || "",
-        timestamp: parsedData.timestamp || "",
-        randsk: parsedData.randsk || "",
         parsedAt: new Date()
       });
     }
- 
+
     res.json({
       status: 'success',
       data: {
@@ -188,21 +147,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
         size: parsedData.size,
         thumbnail: parsedData.thumbnail,
         streamUrl: proxyStreamUrl,
-        dlink: parsedData.dlink,
-        qualities: getQualitiesMap(
-          protocol,
-          host,
-          parsedData.dlink,
-          activeNdus,
-          parsedData.title,
-          parsedData.shortUrl,
-          parsedData.uk,
-          parsedData.shareid,
-          parsedData.fs_id,
-          parsedData.sign,
-          parsedData.timestamp,
-          parsedData.randsk
-        )
+        dlink: parsedData.dlink
       }
     });
   } catch (error) {
