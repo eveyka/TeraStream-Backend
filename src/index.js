@@ -1,0 +1,110 @@
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
+require('dotenv').config();
+
+const authRoutes = require('./routes/auth');
+const userRoutes = require('./routes/users');
+const videoRoutes = require('./routes/video');
+const favoriteRoutes = require('./routes/favorites');
+const playlistRoutes = require('./routes/playlist');
+const historyRoutes = require('./routes/history');
+const notificationRoutes = require('./routes/notifications');
+const supportRoutes = require('./routes/support');
+const adminRoutes = require('./routes/admin');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// MORGAN LOGGER
+app.use(morgan('dev'));
+
+// CORS SETUP (Allow requests from any host for dev flexibility)
+app.use(cors({
+  origin: '*',
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Range', 'Authorization', 'X-Terabox-Cookie']
+}));
+
+// HELMET SECURITY
+// Custom configuration to allow media playback and remote image thumbnails
+app.use(helmet({
+  crossOriginResourcePolicy: false,
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      mediaSrc: ["*"],
+      imgSrc: ["*", "data:"]
+    }
+  }
+}));
+
+// JSON & URLENCODED PARSERS
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// RATE LIMITER
+// A global general rate limiter to prevent DDoS, excluding high-bandwidth video stream chunks!
+const generalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 1000, // Limit each IP to 1000 requests per window
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { status: 'error', message: 'Too many requests. Please try again later.' }
+});
+
+const strictLimiter = rateLimit({
+  windowMs: 1 * 60 * 1000, // 1 minute
+  max: 30, // Limit link parsing or logins to 30 requests per minute
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { status: 'error', message: 'Too many requests. Please slow down.' }
+});
+
+// Apply strict rate-limiting to heavy parsing/auth endpoints
+app.use('/api/video/parse', strictLimiter);
+app.use('/api/auth/login', strictLimiter);
+app.use('/api/auth/register', strictLimiter);
+
+// Mount API Routes
+app.use('/api/auth', generalLimiter, authRoutes);
+app.use('/api/users', generalLimiter, userRoutes);
+app.use('/api/video', videoRoutes); // Exclude video route from global rate limits to protect video stream range requests
+app.use('/api/favorites', generalLimiter, favoriteRoutes);
+app.use('/api/playlist', generalLimiter, playlistRoutes);
+app.use('/api/history', generalLimiter, historyRoutes);
+app.use('/api/notifications', generalLimiter, notificationRoutes);
+app.use('/api/support', generalLimiter, supportRoutes);
+app.use('/api/admin', generalLimiter, adminRoutes);
+
+// Root path diagnostic route
+app.get('/', (req, res) => {
+  res.json({
+    status: 'success',
+    name: 'TeraStream API Server',
+    version: '1.0.0',
+    timestamp: new Date()
+  });
+});
+
+// Global Error Handler Middleware
+app.use((err, req, res, next) => {
+  console.error('[Global Error]', err.stack);
+  res.status(err.status || 500).json({
+    status: 'error',
+    message: err.message || 'Internal Server Error'
+  });
+});
+
+// Initialize Express Listening
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`========================================`);
+  console.log(` TeraStream REST API Server Initialized `);
+  console.log(` Running on: http://localhost:${PORT}     `);
+  console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
+  console.log(`========================================`);
+});
+
+module.exports = app;

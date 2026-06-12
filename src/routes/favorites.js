@@ -1,0 +1,140 @@
+const express = require('express');
+const router = express.Router();
+const { db } = require('../config/firebase');
+const { checkAuth } = require('../middleware/auth');
+
+// 1. POST /api/favorites/add
+// Add a video to user favorites
+router.post('/add', checkAuth(true), async (req, res) => {
+  const { videoId } = req.body;
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest users cannot bookmark videos.' });
+  }
+
+  if (!videoId) {
+    return res.status(400).json({ status: 'error', message: 'videoId is required.' });
+  }
+
+  try {
+    // Check if video exists in cache
+    const videoDoc = await db.collection('videos').doc(videoId).get();
+    if (!videoDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Video cache record not found.' });
+    }
+
+    const favId = `${uid}_${videoId}`;
+    const favRef = db.collection('favorites').doc(favId);
+
+    await favRef.set({
+      id: favId,
+      uid,
+      videoId,
+      savedAt: new Date()
+    });
+
+    // Increment likes count on video doc
+    const currentLikes = videoDoc.data().likesCount || 0;
+    await db.collection('videos').doc(videoId).update({ likesCount: currentLikes + 1 });
+
+    res.json({
+      status: 'success',
+      message: 'Video added to favorites.'
+    });
+  } catch (error) {
+    console.error('[Favorites API] Add error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 2. DELETE /api/favorites/remove
+// Remove video from favorites
+router.delete('/remove', checkAuth(true), async (req, res) => {
+  const { videoId } = req.body;
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest users cannot perform this action.' });
+  }
+
+  if (!videoId) {
+    return res.status(400).json({ status: 'error', message: 'videoId is required.' });
+  }
+
+  try {
+    const favId = `${uid}_${videoId}`;
+    const favRef = db.collection('favorites').doc(favId);
+    
+    const favDoc = await favRef.get();
+    if (!favDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Favorite bookmark not found.' });
+    }
+
+    await favRef.delete();
+
+    // Decrement likes count on video doc
+    const videoDoc = await db.collection('videos').doc(videoId).get();
+    if (videoDoc.exists) {
+      const currentLikes = videoDoc.data().likesCount || 0;
+      await db.collection('videos').doc(videoId).update({ likesCount: Math.max(0, currentLikes - 1) });
+    }
+
+    res.json({
+      status: 'success',
+      message: 'Video removed from favorites.'
+    });
+  } catch (error) {
+    console.error('[Favorites API] Remove error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 3. GET /api/favorites
+// Get all favorites for the logged in user
+router.get('/', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest users do not have favorites.' });
+  }
+
+  try {
+    const favsSnapshot = await db.collection('favorites').where('uid', '==', uid).get();
+    
+    if (favsSnapshot.empty) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    const favorites = [];
+    
+    // Resolve details for each favorite video
+    for (const doc of favsSnapshot.docs) {
+      const favData = doc.data();
+      const videoDoc = await db.collection('videos').doc(favData.videoId).get();
+      if (videoDoc.exists) {
+        favorites.push({
+          savedAt: favData.savedAt,
+          ...videoDoc.data()
+        });
+      }
+    }
+
+    // Sort by save date descending
+    favorites.sort((a, b) => {
+      const dateA = a.savedAt?._seconds || new Date(a.savedAt).getTime();
+      const dateB = b.savedAt?._seconds || new Date(b.savedAt).getTime();
+      return dateB - dateA;
+    });
+
+    res.json({
+      status: 'success',
+      data: favorites
+    });
+  } catch (error) {
+    console.error('[Favorites API] List error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+module.exports = router;
