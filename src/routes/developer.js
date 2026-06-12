@@ -92,8 +92,8 @@ router.get('/profile', checkAuth(true), async (req, res) => {
 /**
  * Helper to build dynamic HLS and original qualities URLs map
  */
-function getQualitiesMap(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id) {
-  const original = buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id);
+function getQualitiesMap(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp) {
+  const original = buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp);
   const buildHlsUrl = (quality) => {
     return original.includes('?') 
       ? `${original}&quality=${quality}` 
@@ -134,7 +134,9 @@ router.get('/parse', checkApiKey, async (req, res) => {
       parsedData.shortUrl,
       parsedData.uk,
       parsedData.shareid,
-      parsedData.fs_id
+      parsedData.fs_id,
+      parsedData.sign,
+      parsedData.timestamp
     );
  
     // Prepare Firestore Cache Object
@@ -149,6 +151,8 @@ router.get('/parse', checkApiKey, async (req, res) => {
       dlink: parsedData.dlink,
       uk: parsedData.uk || "",
       shareid: parsedData.shareid || "",
+      sign: parsedData.sign || "",
+      timestamp: parsedData.timestamp || "",
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -167,6 +171,8 @@ router.get('/parse', checkApiKey, async (req, res) => {
         streamUrl: proxyStreamUrl,
         uk: parsedData.uk || "",
         shareid: parsedData.shareid || "",
+        sign: parsedData.sign || "",
+        timestamp: parsedData.timestamp || "",
         parsedAt: new Date()
       });
     }
@@ -189,7 +195,9 @@ router.get('/parse', checkApiKey, async (req, res) => {
           parsedData.shortUrl,
           parsedData.uk,
           parsedData.shareid,
-          parsedData.fs_id
+          parsedData.fs_id,
+          parsedData.sign,
+          parsedData.timestamp
         )
       }
     });

@@ -108,7 +108,7 @@ export default {
 
     try {
       const payload = await decryptToken(encryptedToken, secretKey);
-      const { dlink, ndus, shortUrl, uk, shareid, fs_id } = payload;
+      const { dlink, ndus, shortUrl, uk, shareid, fs_id, sign: payloadSign, timestamp: payloadTimestamp } = payload;
 
       if (!dlink) {
         return new Response("Decrypted payload missing stream URL", { 
@@ -128,8 +128,8 @@ export default {
         try {
           // Extract sign and timestamp (dstime) from dlink to bypass TeraBox "invalid timestamp" (errno 2) checks
           const dlinkUrl = new URL(dlink);
-          const sign = dlinkUrl.searchParams.get("sign") || "";
-          const timestamp = dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
+          const sign = payloadSign || dlinkUrl.searchParams.get("sign") || "";
+          const timestamp = payloadTimestamp || dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
 
           const type = `M3U8_AUTO_${quality}`;
           let streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
