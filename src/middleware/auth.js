@@ -47,8 +47,19 @@ function checkAuth(required = true) {
           status: 'active',
           joinedAt: new Date()
         };
+      }
+
+      // Automatically override role to 'admin' for the master email
+      if (userProfile.email === 'jupiterbania472@gmail.com') {
+        userProfile.role = 'admin';
+      }
+
+      if (!userDoc.exists) {
         // Auto-save user record if not present
         await db.collection('users').doc(uid).set(userProfile);
+      } else if (userDoc.data().role !== userProfile.role) {
+        // Sync role to database if it changed (e.g. from user to admin)
+        await db.collection('users').doc(uid).update({ role: userProfile.role });
       }
 
       // Check if user is banned

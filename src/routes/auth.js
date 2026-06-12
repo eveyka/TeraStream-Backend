@@ -221,8 +221,13 @@ router.post('/google', async (req, res) => {
       user: profile
     });
   } catch (error) {
-    console.error('[Auth API] Google Sign-In error:', error.message);
-    res.status(400).json({ status: 'error', message: 'Google authentication failed.' });
+    console.error('[Auth API] Google Sign-In error:', error.code || error.message);
+    const errorMsg = error.code === 'auth/argument-error' || error.code === 'auth/id-token-expired'
+      ? 'Google session expired. Please sign in again.'
+      : error.code === 'auth/invalid-id-token'
+      ? 'Invalid Google token. Please try signing in again.'
+      : 'Google authentication failed. Please try again.';
+    res.status(400).json({ status: 'error', message: errorMsg });
   }
 });
 

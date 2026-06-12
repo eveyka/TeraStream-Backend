@@ -14,6 +14,7 @@ const historyRoutes = require('./routes/history');
 const notificationRoutes = require('./routes/notifications');
 const supportRoutes = require('./routes/support');
 const adminRoutes = require('./routes/admin');
+const developerRoutes = require('./routes/developer');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -78,6 +79,7 @@ app.use('/api/history', generalLimiter, historyRoutes);
 app.use('/api/notifications', generalLimiter, notificationRoutes);
 app.use('/api/support', generalLimiter, supportRoutes);
 app.use('/api/admin', generalLimiter, adminRoutes);
+app.use('/api/developer', developerRoutes);
 
 // Root path diagnostic route
 app.get('/', (req, res) => {

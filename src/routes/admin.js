@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const os = require('os');
+const crypto = require('crypto');
 const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
@@ -205,6 +206,88 @@ router.post('/video/featured', async (req, res) => {
       message: `Video featured tag updated to ${!!featured}.`
     });
   } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 7. GET /api/admin/developers
+// Lists all users with pending, active, or suspended developer accounts
+router.get('/developers', async (req, res) => {
+  try {
+    const snapshot = await db.collection('users').get();
+    const developers = [];
+
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      if (data.developerPlan) {
+        developers.push({
+          uid: data.uid,
+          username: data.username,
+          email: data.email,
+          avatarUrl: data.avatarUrl,
+          developerPlan: data.developerPlan,
+          apiKey: data.apiKey || null
+        });
+      }
+    });
+
+    res.json({ status: 'success', data: developers });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 8. PUT /api/admin/developers/:uid
+// Approves/Updates a developer's API Key and subscription limits
+router.put('/developers/:uid', async (req, res) => {
+  const { uid } = req.params;
+  const { status, requestLimit, expiresAt, pricePaid } = req.body;
+
+  if (!status) {
+    return res.status(400).json({ status: 'error', message: 'status is required.' });
+  }
+
+  try {
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+
+    if (!userDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'User not found.' });
+    }
+
+    const userData = userDoc.data();
+    const currentPlan = userData.developerPlan || {};
+
+    let apiKey = userData.apiKey || currentPlan.apiKey;
+    
+    // Generate secure live API Key if status is active and user does not have one yet
+    if (status === 'active' && !apiKey) {
+      apiKey = 'ts_live_' + crypto.randomBytes(20).toString('hex');
+    }
+
+    const updatedPlan = {
+      status,
+      apiKey: status === 'active' ? apiKey : (status === 'inactive' ? null : apiKey),
+      requestLimit: parseInt(requestLimit) || currentPlan.requestLimit || 0,
+      requestUsed: currentPlan.requestUsed || 0,
+      pricePaid: parseFloat(pricePaid) || currentPlan.pricePaid || 0,
+      expiresAt: expiresAt || currentPlan.expiresAt || null,
+      requestedAt: currentPlan.requestedAt || null
+    };
+
+    // Update root level apiKey for fast index querying, and plan details object
+    await userRef.update({
+      apiKey: status === 'active' ? apiKey : (status === 'inactive' ? null : apiKey),
+      developerPlan: updatedPlan
+    });
+
+    res.json({
+      status: 'success',
+      message: 'Developer API subscription profile updated successfully.',
+      data: updatedPlan
+    });
+  } catch (error) {
+    console.error('[Admin API] Developer update error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
