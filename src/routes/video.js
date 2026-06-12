@@ -136,55 +136,83 @@ router.get('/stream', async (req, res) => {
   }
 
   try {
-    const parsedUrl = new URL(dlink);
-    const isHttps = parsedUrl.protocol === 'https:';
-    const requestLib = isHttps ? https : http;
-    const activeAgent = isHttps ? httpsAgent : httpAgent;
+    let currentProxyReq = null;
 
-    const proxyReq = requestLib.request(dlink, {
-      method: 'GET',
-      headers,
-      agent: activeAgent,
-      timeout: 30000
-    }, (proxyRes) => {
-      // Set response headers and status code
-      const outgoingHeaders = {
-        'content-type': proxyRes.headers['content-type'],
-        'content-length': proxyRes.headers['content-length'],
-        'content-range': proxyRes.headers['content-range'],
-        'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
-        'content-disposition': proxyRes.headers['content-disposition'],
-        'location': proxyRes.headers['location'],
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, OPTIONS',
-        'Access-Control-Allow-Headers': 'Range, Content-Type',
-        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
-      };
+    const startProxy = (targetUrl, redirectCount = 0) => {
+      if (redirectCount > 5) {
+        console.error('[Video Proxy] Too many redirects');
+        if (!res.headersSent) {
+          res.status(508).send('Stream proxy error: Too many redirects');
+        }
+        return;
+      }
 
-      // Filter out undefined headers to avoid ERR_HTTP_INVALID_HEADER_VALUE
-      Object.keys(outgoingHeaders).forEach(key => {
-        if (outgoingHeaders[key] === undefined) {
-          delete outgoingHeaders[key];
+      const parsedUrl = new URL(targetUrl);
+      const isHttps = parsedUrl.protocol === 'https:';
+      const requestLib = isHttps ? https : http;
+      const activeAgent = isHttps ? httpsAgent : httpAgent;
+
+      currentProxyReq = requestLib.request(targetUrl, {
+        method: 'GET',
+        headers,
+        agent: activeAgent,
+        timeout: 30000
+      }, (proxyRes) => {
+        // Handle redirect internally to avoid exposing foreign locations to CORS-restricted client fetches
+        if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
+          let nextUrl = proxyRes.headers.location;
+          if (!nextUrl.startsWith('http')) {
+            nextUrl = new URL(nextUrl, targetUrl).href;
+          }
+          console.log(`[Video Proxy] Redirect ${redirectCount + 1} to: ${nextUrl}`);
+          currentProxyReq.destroy();
+          return startProxy(nextUrl, redirectCount + 1);
+        }
+
+        // Set response headers and status code
+        const outgoingHeaders = {
+          'content-type': proxyRes.headers['content-type'],
+          'content-length': proxyRes.headers['content-length'],
+          'content-range': proxyRes.headers['content-range'],
+          'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
+          'content-disposition': proxyRes.headers['content-disposition'],
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          'Access-Control-Allow-Headers': 'Range, Content-Type',
+          'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
+        };
+
+        // Filter out undefined headers to avoid ERR_HTTP_INVALID_HEADER_VALUE
+        Object.keys(outgoingHeaders).forEach(key => {
+          if (outgoingHeaders[key] === undefined) {
+            delete outgoingHeaders[key];
+          }
+        });
+
+        res.writeHead(proxyRes.statusCode, outgoingHeaders);
+        proxyRes.pipe(res);
+      });
+
+      currentProxyReq.on('error', (error) => {
+        console.error('[Video Proxy] Stream error:', error.message);
+        if (!res.headersSent) {
+          res.status(500).send(`Stream proxy error: ${error.message}`);
         }
       });
 
-      res.writeHead(proxyRes.statusCode, outgoingHeaders);
-      proxyRes.pipe(res);
-    });
-
-    proxyReq.on('error', (error) => {
-      console.error('[Video Proxy] Stream error:', error.message);
-      if (!res.headersSent) {
-        res.status(500).send(`Stream proxy error: ${error.message}`);
+      // Setup client abort connection cleanup once
+      if (redirectCount === 0) {
+        req.on('close', () => {
+          if (currentProxyReq) {
+            currentProxyReq.destroy();
+          }
+        });
       }
-    });
 
-    // Abort upstream connection immediately when browser cancels request
-    req.on('close', () => {
-      proxyReq.destroy();
-    });
+      currentProxyReq.end();
+    };
 
-    proxyReq.end();
+    startProxy(dlink);
   } catch (error) {
     console.error('[Video Proxy] Setup error:', error.message);
     if (!res.headersSent) {
