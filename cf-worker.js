@@ -108,7 +108,7 @@ export default {
 
     try {
       const payload = await decryptToken(encryptedToken, secretKey);
-      const { dlink, ndus, shortUrl, uk, shareid, fs_id, sign: payloadSign, timestamp: payloadTimestamp } = payload;
+      const { dlink, ndus, shortUrl, uk, shareid, fs_id, sign, timestamp } = payload;
 
       if (!dlink) {
         return new Response("Decrypted payload missing stream URL", { 
@@ -126,15 +126,22 @@ export default {
           });
         }
         try {
-          // Extract sign and timestamp (dstime) from dlink to bypass TeraBox "invalid timestamp" (errno 2) checks
-          const dlinkUrl = new URL(dlink);
-          const sign = payloadSign || dlinkUrl.searchParams.get("sign") || "";
-          const timestamp = payloadTimestamp || dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
+          // Use sign and timestamp from token payload, fallback to dlink parameters if not present
+          let activeSign = sign || "";
+          let activeTimestamp = timestamp || "";
+          
+          if (!activeSign || !activeTimestamp) {
+            try {
+              const dlinkUrl = new URL(dlink);
+              if (!activeSign) activeSign = dlinkUrl.searchParams.get("sign") || "";
+              if (!activeTimestamp) activeTimestamp = dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
+            } catch (_) {}
+          }
 
           const type = `M3U8_AUTO_${quality}`;
           let streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
-          if (sign) streamingApiUrl += `&sign=${encodeURIComponent(sign)}`;
-          if (timestamp) streamingApiUrl += `&timestamp=${timestamp}`;
+          if (activeSign) streamingApiUrl += `&sign=${encodeURIComponent(activeSign)}`;
+          if (activeTimestamp) streamingApiUrl += `&timestamp=${activeTimestamp}`;
           
           const headers = new Headers();
           headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');

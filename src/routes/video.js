@@ -493,10 +493,10 @@ router.get('/details', checkAuth(false), async (req, res) => {
       ? videoData.parsedAt._seconds * 1000 
       : new Date(videoData.parsedAt).getTime();
 
-    // Check if the link has expired (4 hours limit to be safe) or HLS metadata/sign is missing
+    // Check if the link has expired (4 hours limit to be safe) or HLS metadata (including sign/timestamp) is missing
     const isMissingMetadata = !videoData.uk || !videoData.shareid || !videoData.fs_id || !videoData.sign || !videoData.timestamp;
     if (((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) || isMissingMetadata) && videoData.shortUrl) {
-      console.log(`[Details API] Video ${id} dlink is older than 4 hours or missing HLS metadata/sign. Re-resolving link...`);
+      console.log(`[Details API] Video ${id} dlink is older than 4 hours or missing HLS metadata. Re-resolving link...`);
       try {
         const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
         const freshParsed = await parseTeraBoxLink(videoData.shortUrl, activeNdus);
@@ -550,8 +550,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
       videoData.uk,
       videoData.shareid,
       videoData.fs_id,
-      videoData.sign,
-      videoData.timestamp
+      videoData.sign || "",
+      videoData.timestamp || ""
     );
     videoData.qualities = getQualitiesMap(
       protocol,
@@ -563,8 +563,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
       videoData.uk,
       videoData.shareid,
       videoData.fs_id,
-      videoData.sign,
-      videoData.timestamp
+      videoData.sign || "",
+      videoData.timestamp || ""
     );
 
     res.json({ status: 'success', data: videoData });
@@ -610,8 +610,8 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
     list = list.map(v => ({
       ...v,
-      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id, v.sign, v.timestamp),
-      qualities: getQualitiesMap(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id, v.sign, v.timestamp)
+      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id, v.sign || "", v.timestamp || ""),
+      qualities: getQualitiesMap(protocol, host, v.dlink, activeNdus, v.title, v.shortUrl, v.uk, v.shareid, v.fs_id, v.sign || "", v.timestamp || "")
     }));
 
     res.json({ status: 'success', data: list });
