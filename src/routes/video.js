@@ -253,6 +253,88 @@ router.post('/download', checkAuth(false), async (req, res) => {
   }
 });
 
+// 4b. GET /api/video/downloads
+// Get user download history
+router.get('/downloads', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest users do not have download history.' });
+  }
+
+  try {
+    const snapshot = await db.collection('downloads').where('uid', '==', uid).get();
+    
+    if (snapshot.empty) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    const downloadItems = [];
+    
+    for (const doc of snapshot.docs) {
+      const dlData = doc.data();
+      const videoDoc = await db.collection('videos').doc(dlData.videoId).get();
+      if (videoDoc.exists) {
+        downloadItems.push({
+          id: dlData.id,
+          videoId: dlData.videoId,
+          status: dlData.status || 'completed',
+          progress: dlData.progress || 100,
+          downloadedAt: dlData.downloadedAt,
+          title: videoDoc.data().title,
+          size: videoDoc.data().size,
+          thumbnail: videoDoc.data().thumbnail,
+        });
+      }
+    }
+
+    // Sort by downloaded date descending
+    downloadItems.sort((a, b) => {
+      const dateA = a.downloadedAt?._seconds || new Date(a.downloadedAt).getTime();
+      const dateB = b.downloadedAt?._seconds || new Date(b.downloadedAt).getTime();
+      return dateB - dateA;
+    });
+
+    res.json({
+      status: 'success',
+      data: downloadItems
+    });
+  } catch (error) {
+    console.error('[Video API] Downloads history error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 4c. DELETE /api/video/downloads/:id
+// Delete a specific download history record
+router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+  const { id } = req.params;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest users do not have download history.' });
+  }
+
+  try {
+    const docRef = db.collection('downloads').doc(id);
+    const doc = await docRef.get();
+    
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Download record not found.' });
+    }
+
+    if (doc.data().uid !== uid) {
+      return res.status(403).json({ status: 'error', message: 'Unauthorized.' });
+    }
+
+    await docRef.delete();
+    res.json({ status: 'success', message: 'Download record removed.' });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+
 // 5. GET /api/video/details
 // Fetch cached video info from the system
 router.get('/details', checkAuth(false), async (req, res) => {
