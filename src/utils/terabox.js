@@ -261,6 +261,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       thumbnail: thumbnail,
       dlink: file.dlink,
       shortUrl: shorturl,
+      fs_id: file.fs_id || file.fid || "",
       jsToken,
       logid
     };
@@ -320,6 +321,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         thumbnail: thumbnail,
         dlink: file.dlink,
         shortUrl: shorturl,
+        fs_id: file.fs_id || file.fid || "",
         jsToken: "",
         logid: ""
       };

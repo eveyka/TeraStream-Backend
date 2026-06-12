@@ -29,10 +29,11 @@ const httpAgent = new http.Agent({
 const DEFAULT_NDUS = process.env.TERABOX_NDUS_COOKIE || '';
 
 /**
- * Helper to compute unique ID for a video shortUrl
+ * Helper to compute unique ID for a video shortUrl or fs_id
  */
-function getVideoId(shortUrl) {
-  return crypto.createHash('md5').update(shortUrl).digest('hex');
+function getVideoId(fs_id, shortUrl) {
+  const uniqueKey = fs_id ? String(fs_id) : shortUrl;
+  return crypto.createHash('md5').update(uniqueKey).digest('hex');
 }
 
 // 1. POST /api/video/parse
@@ -56,7 +57,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
   try {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
-    const videoId = getVideoId(parsedData.shortUrl);
+    const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Build the streaming proxy URL pointing to our current server
     const host = req.get('host');
@@ -67,6 +68,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const videoCache = {
       id: videoId,
       shortUrl: parsedData.shortUrl,
+      fs_id: parsedData.fs_id || "",
       title: parsedData.title,
       size: parsedData.size,
       thumbnail: parsedData.thumbnail,
@@ -439,6 +441,9 @@ router.get('/search', checkAuth(false), async (req, res) => {
       const q = query.toLowerCase().trim();
       list = list.filter(v => (v.title || '').toLowerCase().includes(q));
     }
+
+    // Only return videos that have been played at least once
+    list = list.filter(v => (v.viewsCount || 0) > 0);
 
     // sort ordering
     if (order === 'viewsCount') {
