@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { checkApiKey } = require('../middleware/apiKey');
-const { parseTeraBoxLink } = require('../utils/terabox');
+const { parseTeraBoxLink, buildProxyStreamUrl } = require('../utils/terabox');
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -104,10 +104,10 @@ router.get('/parse', checkApiKey, async (req, res) => {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
-    // Build the streaming proxy URL pointing to our current server
+    // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = `${protocol}://${host}/api/video/stream?url=${encodeURIComponent(parsedData.dlink)}&ndus=${encodeURIComponent(activeNdus)}`;
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
 
     // Prepare Firestore Cache Object
     const videoCache = {

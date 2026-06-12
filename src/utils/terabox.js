@@ -1,4 +1,5 @@
 const axios = require('axios');
+const crypto = require('crypto');
 
 /**
  * Extracts the shorturl token from a TeraBox share link.
@@ -332,8 +333,60 @@ async function parseTeraBoxLink(shareUrl, ndus) {
   }
 }
 
+const SECRET = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
+const ENCRYPTION_KEY = crypto.createHash('sha256').update(SECRET).digest(); // Exactly 32 bytes key
+const IV_LENGTH = 16; // 16 bytes IV
+
+/**
+ * Encrypts a stream payload containing dlink and ndus.
+ */
+function encryptStreamToken(payload) {
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
+  let encrypted = cipher.update(payload, 'utf8');
+  encrypted = Buffer.concat([encrypted, cipher.final()]);
+  return iv.toString('hex') + ':' + encrypted.toString('hex');
+}
+
+/**
+ * Decrypts a stream token and returns the payload string.
+ */
+function decryptStreamToken(token) {
+  const parts = token.split(':');
+  if (parts.length !== 2) throw new Error("Invalid token format");
+  const iv = Buffer.from(parts[0], 'hex');
+  const encryptedText = Buffer.from(parts[1], 'hex');
+  const decipher = crypto.createDecipheriv('aes-256-cbc', ENCRYPTION_KEY, iv);
+  let decrypted = decipher.update(encryptedText);
+  decrypted = Buffer.concat([decrypted, decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
+/**
+ * Builds a secure streaming proxy URL.
+ */
+function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
+  const tokenPayload = JSON.stringify({ dlink, ndus });
+  const token = encryptStreamToken(tokenPayload);
+  const cleanTitle = (title || 'video.mp4')
+    .replace(/[^\w\s\-\.]/g, '') // remove special chars
+    .replace(/\s+/g, '-');        // replace spaces with hyphens
+  const fileName = encodeURIComponent(cleanTitle);
+
+  const customStreamProxy = process.env.STREAM_PROXY_URL || '';
+  let streamBaseUrl = `${protocol}://${host}/api/video/stream`;
+  if (customStreamProxy) {
+    streamBaseUrl = customStreamProxy.replace(/\/$/, '');
+  }
+
+  return `${streamBaseUrl}?token=${encodeURIComponent(token)}&file_name=${fileName}`;
+}
+
 module.exports = {
   extractShortUrl,
   extractFullToken,
-  parseTeraBoxLink
+  parseTeraBoxLink,
+  encryptStreamToken,
+  decryptStreamToken,
+  buildProxyStreamUrl
 };

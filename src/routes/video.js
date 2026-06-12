@@ -4,7 +4,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
-const { parseTeraBoxLink } = require('../utils/terabox');
+const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken } = require('../utils/terabox');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { getSystemNdusCookie } = require('./admin');
@@ -55,10 +55,10 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
-    // Build the streaming proxy URL pointing to our current server
+    // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = `${protocol}://${host}/api/video/stream?url=${encodeURIComponent(parsedData.dlink)}&ndus=${encodeURIComponent(activeNdus)}`;
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
 
     // Prepare Firestore Cache Object
     const videoCache = {
@@ -124,11 +124,23 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 // 2. GET /api/video/stream
 // Streaming proxy with Range request support to allow seek/buffer
 router.get('/stream', async (req, res) => {
-  const dlink = req.query.url;
-  const ndus = req.query.ndus || DEFAULT_NDUS;
+  let dlink = req.query.url;
+  let ndus = req.query.ndus || DEFAULT_NDUS;
+
+  if (req.query.token) {
+    try {
+      const decrypted = decryptStreamToken(req.query.token);
+      const parsed = JSON.parse(decrypted);
+      dlink = parsed.dlink;
+      ndus = parsed.ndus || ndus;
+    } catch (err) {
+      console.error('[Video Proxy] Token decryption failed:', err.message);
+      return res.status(400).send('Invalid or expired stream token');
+    }
+  }
 
   if (!dlink) {
-    return res.status(400).send('Url query parameter is required');
+    return res.status(400).send('Url or token query parameter is required');
   }
 
   const clientRange = req.headers.get ? req.headers.get('Range') : req.headers['range'];
@@ -439,7 +451,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
         
         const host = req.get('host');
         const protocol = req.protocol;
-        const proxyStreamUrl = `${protocol}://${host}/api/video/stream?url=${encodeURIComponent(freshParsed.dlink)}&ndus=${encodeURIComponent(activeNdus)}`;
+        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeNdus, freshParsed.title);
 
         const updatedFields = {
           dlink: freshParsed.dlink,
