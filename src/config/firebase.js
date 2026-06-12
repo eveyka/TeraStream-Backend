@@ -7,8 +7,10 @@ let db;
 let auth;
 let isMock = false;
 
-// Prepare directory for mock DB JSON files
-const mockDbDir = path.join(__dirname, '../../data');
+// Prepare directory for mock DB JSON files (use writeable /tmp on Vercel)
+const mockDbDir = process.env.VERCEL 
+  ? '/tmp/data' 
+  : path.join(__dirname, '../../data');
 if (!fs.existsSync(mockDbDir)) {
   fs.mkdirSync(mockDbDir, { recursive: true });
 }

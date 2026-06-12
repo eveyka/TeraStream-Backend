@@ -98,13 +98,15 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Initialize Express Listening
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`========================================`);
-  console.log(` TeraStream REST API Server Initialized `);
-  console.log(` Running on: http://localhost:${PORT}     `);
-  console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`========================================`);
-});
+// Initialize Express Listening (only locally, Vercel wraps the app instance directly)
+if (!process.env.VERCEL) {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`========================================`);
+    console.log(` TeraStream REST API Server Initialized `);
+    console.log(` Running on: http://localhost:${PORT}     `);
+    console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
+    console.log(`========================================`);
+  });
+}
 
 module.exports = app;
