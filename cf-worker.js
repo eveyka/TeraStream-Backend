@@ -108,7 +108,7 @@ export default {
 
     try {
       const payload = await decryptToken(encryptedToken, secretKey);
-      const { dlink, ndus, shortUrl, uk, shareid, fs_id, sign, timestamp } = payload;
+      const { dlink, ndus, shortUrl, uk, shareid, fs_id, sign, timestamp, randsk } = payload;
 
       if (!dlink) {
         return new Response("Decrypted payload missing stream URL", { 
@@ -119,41 +119,75 @@ export default {
 
       // If HLS quality is requested, resolve the playlist. If HLS fails, return error codes so Hls.js client can trigger fallback.
       if (quality) {
-        if (!shortUrl || !uk || !shareid || !fs_id) {
-          return new Response("Missing HLS metadata in token payload. Re-parse the link.", { 
+        if (!shortUrl) {
+          return new Response("Missing shortUrl in token payload. Re-parse the link.", { 
             status: 400, 
             headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" } 
           });
         }
         try {
-          // Use sign and timestamp from token payload, fallback to dlink parameters if not present
+          let activeUk = uk;
+          let activeShareid = shareid;
           let activeSign = sign || "";
           let activeTimestamp = timestamp || "";
-          
-          if (!activeSign || !activeTimestamp) {
-            try {
-              const dlinkUrl = new URL(dlink);
-              if (!activeSign) activeSign = dlinkUrl.searchParams.get("sign") || "";
-              if (!activeTimestamp) activeTimestamp = dlinkUrl.searchParams.get("timestamp") || dlinkUrl.searchParams.get("dstime") || "";
-            } catch (_) {}
+          let activeRandsk = randsk || "";
+
+          // Only fetch fresh credentials from shorturlinfo API if signatures are not already in the token payload
+          if (!activeUk || !activeShareid || !activeSign || !activeTimestamp || !activeRandsk) {
+            // 1. Fetch fresh sign, timestamp, and randsk from TeraBox shorturlinfo API
+            const shortUrlInfoUrl = `https://www.terabox.com/api/shorturlinfo?app_id=250528&shorturl=1${shortUrl}&root=1&scene=`;
+            
+            const infoHeaders = new Headers();
+            infoHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+            infoHeaders.set('Referer', 'https://www.terabox.com/');
+            if (ndus) {
+              infoHeaders.set('Cookie', `ndus=${ndus}; lang=en;`);
+            }
+
+            const infoRes = await fetch(shortUrlInfoUrl, {
+              method: 'GET',
+              headers: infoHeaders
+            });
+            const infoJson = await infoRes.json();
+
+            if (infoJson.errno !== 0) {
+              return new Response(`TeraBox shorturlinfo API returned error: ${infoJson.errno} (${infoJson.show_msg || 'Session expired or blocked'})`, {
+                status: 502,
+                headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" }
+              });
+            }
+
+            activeUk = uk || infoJson.uk_str || infoJson.uk || "";
+            activeShareid = shareid || infoJson.shareid || "";
+            activeSign = infoJson.sign || "";
+            activeTimestamp = infoJson.timestamp || "";
+            activeRandsk = infoJson.randsk || "";
+
+            if (!activeUk || !activeShareid || !activeSign || !activeTimestamp) {
+              return new Response("Failed to retrieve mandatory HLS signatures from shorturlinfo API.", {
+                status: 502,
+                headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" }
+              });
+            }
           }
 
+          // 2. Fetch M3U8 Playlist from TeraBox streaming API using retrieved signatures
           const type = `M3U8_AUTO_${quality}`;
-          let streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
-          if (activeSign) streamingApiUrl += `&sign=${encodeURIComponent(activeSign)}`;
-          if (activeTimestamp) streamingApiUrl += `&timestamp=${activeTimestamp}`;
+          const streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=1${shortUrl}&uk=${activeUk}&shareid=${activeShareid}&fid=${fs_id}&type=${type}&sign=${encodeURIComponent(activeSign)}&timestamp=${activeTimestamp}`;
           
-          const headers = new Headers();
-          headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-          headers.set('Referer', 'https://www.terabox.com/');
-          if (ndus) {
-            headers.set('Cookie', `ndus=${ndus}; lang=en;`);
-          }
+          const streamingHeaders = new Headers();
+          streamingHeaders.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+          streamingHeaders.set('Referer', 'https://www.terabox.com/');
+          
+          let cookieString = `lang=en;`;
+          if (ndus) cookieString += `ndus=${ndus}; `;
+          if (activeRandsk) cookieString += `bdshare_randsk=${encodeURIComponent(activeRandsk)};`;
+          streamingHeaders.set('Cookie', cookieString);
 
           // Request TeraBox streaming playlist URL
           const apiResponse = await fetch(streamingApiUrl, {
             method: 'GET',
-            headers: headers
+            headers: streamingHeaders
           });
 
           const apiJson = await apiResponse.json();
@@ -163,7 +197,7 @@ export default {
             // Fetch the raw .m3u8 file
             const m3u8Response = await fetch(m3u8Url, {
               method: 'GET',
-              headers: headers
+              headers: streamingHeaders
             });
 
             const m3u8Text = await m3u8Response.text();
@@ -194,7 +228,7 @@ export default {
               }
             });
           } else {
-            return new Response(`TeraBox streaming API returned error: ${apiJson.errno || 'No URL'}`, {
+            return new Response(`TeraBox streaming API returned error: ${apiJson.errno || 'No URL'} (${apiJson.show_msg || 'Check cookie/credentials'})`, {
               status: 502,
               headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" }
             });

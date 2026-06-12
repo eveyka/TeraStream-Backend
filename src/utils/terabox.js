@@ -118,7 +118,11 @@ async function parseTeraBoxLink(shareUrl, ndus) {
     const fullToken = extractFullToken(shareUrl) || shorturl;
     const parsedShare = new URL(shareUrl);
     const host = parsedShare.host || 'www.terabox.app';
-    let currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${fullToken}`;
+    let tokenForUrl = fullToken;
+    if (tokenForUrl && !tokenForUrl.startsWith("1")) {
+      tokenForUrl = "1" + tokenForUrl;
+    }
+    let currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${tokenForUrl}`;
     let redirectCount = 0;
     let lastHtml = "";
     let lastResponseUrl = currentUrl;
@@ -275,6 +279,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       shareid: apiData.shareid || "",
       sign: sign || "",
       timestamp: timestamp || "",
+      randsk: cookieJar.bdshare_randsk || "",
       jsToken,
       logid
     };
@@ -348,6 +353,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         shareid: upstream.shareid || "",
         sign: proxySign,
         timestamp: proxyTimestamp,
+        randsk: decodeURIComponent(upstream.randsk || ""),
         jsToken: "",
         logid: ""
       };
@@ -390,7 +396,7 @@ function decryptStreamToken(token) {
 /**
  * Builds a secure streaming proxy URL.
  */
-function buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp) {
+function buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, shareid, fs_id, sign, timestamp, randsk) {
   const tokenPayload = JSON.stringify({ 
     dlink, 
     ndus,
@@ -399,7 +405,8 @@ function buildProxyStreamUrl(protocol, host, dlink, ndus, title, shortUrl, uk, s
     shareid: shareid || '',
     fs_id: fs_id || '',
     sign: sign || '',
-    timestamp: timestamp || ''
+    timestamp: timestamp || '',
+    randsk: randsk || ''
   });
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
