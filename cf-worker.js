@@ -121,11 +121,24 @@ export default {
       const maxRedirects = 5;
 
       while (redirectCount < maxRedirects) {
-        response = await fetch(currentUrl, {
+        // Build fetch options, adding Cloudflare CDN edge caching to the final streaming request
+        const fetchOptions = {
           method: 'GET',
           headers: headers,
           redirect: 'manual' // Do not auto-follow redirects to prevent losing cookies
-        });
+        };
+
+        // Cache the final direct CDN video URL on Cloudflare global edge CDN to minimize buffering latency
+        // Note: TeraBox links are valid for 8 hours, so we cache for 8 hours (28800 seconds)
+        if (redirectCount === maxRedirects - 1 || currentUrl.includes("d.pcs.baidu.com") || currentUrl.includes("pcs.baidu.com")) {
+          fetchOptions.cf = {
+            cacheEverything: true,
+            cacheTtl: 28800,
+            cacheKey: currentUrl,
+          };
+        }
+
+        response = await fetch(currentUrl, fetchOptions);
 
         // If redirected (3xx status code), follow it manually with original headers
         if (response.status >= 300 && response.status < 400) {

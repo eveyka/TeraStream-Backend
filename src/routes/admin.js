@@ -9,24 +9,77 @@ const { checkAuth, restrictTo } = require('../middleware/auth');
 // Allows admin to update the system TeraBox session cookie live without redeploy.
 // Loaded from Firestore on first use (if available), falls back to .env value.
 let runtimeNdusCookie = process.env.TERABOX_NDUS_COOKIE || '';
+let runtimePremiumCookies = [];
+let runtimeNormalCookies = [];
 let runtimeNdusLoaded = false;
 
-async function getSystemNdusCookie() {
+async function getSystemCookies() {
   if (!runtimeNdusLoaded) {
     try {
       const configDoc = await db.collection('system').doc('config').get();
-      if (configDoc.exists && configDoc.data().ndusCookie) {
-        runtimeNdusCookie = configDoc.data().ndusCookie;
-        console.log('[Admin] Loaded system ndus cookie from Firestore config.');
+      if (configDoc.exists) {
+        const data = configDoc.data();
+        if (data.ndusCookie) {
+          runtimeNdusCookie = data.ndusCookie;
+        }
+        if (Array.isArray(data.premiumCookies)) {
+          runtimePremiumCookies = data.premiumCookies;
+        }
+        if (Array.isArray(data.normalCookies)) {
+          runtimeNormalCookies = data.normalCookies;
+        }
+        console.log('[Admin] Loaded system cookies (ndus, premium, normal) from Firestore.');
       }
     } catch (_) {}
     runtimeNdusLoaded = true;
   }
-  return runtimeNdusCookie;
+  return {
+    fallback: runtimeNdusCookie,
+    premium: runtimePremiumCookies,
+    normal: runtimeNormalCookies
+  };
 }
 
-// Export getter so video.js can import and use it
+async function getSystemNdusCookie() {
+  const cookies = await getSystemCookies();
+  return cookies.fallback;
+}
+
+async function selectActiveCookie(user) {
+  const cookies = await getSystemCookies();
+  const isPremiumUser = user && user.uid !== 'guest';
+
+  if (isPremiumUser) {
+    if (cookies.premium.length > 0) {
+      // Rotate premium cookies
+      const idx = Math.floor(Math.random() * cookies.premium.length);
+      console.log(`[Cookies] Selected Premium Cookie ${idx + 1}/${cookies.premium.length} for premium user`);
+      return cookies.premium[idx];
+    }
+    // Fallback to normal cookies if premium list is empty
+    if (cookies.normal.length > 0) {
+      const idx = Math.floor(Math.random() * cookies.normal.length);
+      console.log(`[Cookies] Fallback to Normal Cookie ${idx + 1}/${cookies.normal.length} for premium user`);
+      return cookies.normal[idx];
+    }
+  } else {
+    // Guest or free user: use normal cookies
+    if (cookies.normal.length > 0) {
+      const idx = Math.floor(Math.random() * cookies.normal.length);
+      console.log(`[Cookies] Selected Normal Cookie ${idx + 1}/${cookies.normal.length} for guest/free user`);
+      return cookies.normal[idx];
+    }
+  }
+
+  // Final fallback to system main cookie
+  console.log(`[Cookies] Fallback to default system cookie`);
+  return cookies.fallback || process.env.TERABOX_NDUS_COOKIE || '';
+}
+
+// Export getters and helpers so video.js can import and use them
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
+module.exports.getSystemCookies = getSystemCookies;
+module.exports.selectActiveCookie = selectActiveCookie;
 
 // Secure all admin routes
 router.use(checkAuth(true));
@@ -323,47 +376,74 @@ router.put('/developers/:uid', async (req, res) => {
 });
 
 // 9. PUT /api/admin/system/cookie
-// Update the global TeraBox ndus session cookie at runtime (no redeploy needed)
+// Update the global TeraBox system cookies config at runtime
 router.put('/system/cookie', async (req, res) => {
-  const { ndusCookie } = req.body;
-
-  if (!ndusCookie || ndusCookie.trim().length < 10) {
-    return res.status(400).json({ status: 'error', message: 'A valid ndus cookie value is required.' });
-  }
+  const { ndusCookie, premiumCookies, normalCookies } = req.body;
 
   try {
-    // Update in-memory store immediately
-    runtimeNdusCookie = ndusCookie.trim();
-    runtimeNdusLoaded = true;
-
-    // Persist to Firestore so it survives cold starts
-    await db.collection('system').doc('config').set({
-      ndusCookie: runtimeNdusCookie,
+    const updateData = {
       updatedAt: new Date(),
       updatedBy: req.user?.email || 'admin'
-    }, { merge: true });
+    };
+
+    if (ndusCookie !== undefined) {
+      if (ndusCookie.trim().length > 0 && ndusCookie.trim().length < 10) {
+        return res.status(400).json({ status: 'error', message: 'A valid fallback ndus cookie value is required.' });
+      }
+      runtimeNdusCookie = ndusCookie.trim();
+      updateData.ndusCookie = runtimeNdusCookie;
+    }
+
+    if (premiumCookies !== undefined) {
+      if (!Array.isArray(premiumCookies)) {
+        return res.status(400).json({ status: 'error', message: 'premiumCookies must be an array of strings.' });
+      }
+      runtimePremiumCookies = premiumCookies.map(c => String(c).trim()).filter(c => c.length > 5);
+      updateData.premiumCookies = runtimePremiumCookies;
+    }
+
+    if (normalCookies !== undefined) {
+      if (!Array.isArray(normalCookies)) {
+        return res.status(400).json({ status: 'error', message: 'normalCookies must be an array of strings.' });
+      }
+      runtimeNormalCookies = normalCookies.map(c => String(c).trim()).filter(c => c.length > 5);
+      updateData.normalCookies = runtimeNormalCookies;
+    }
+
+    runtimeNdusLoaded = true;
+
+    // Persist to Firestore config document
+    await db.collection('system').doc('config').set(updateData, { merge: true });
 
     res.json({
       status: 'success',
-      message: 'System TeraBox cookie updated successfully. New cookie is now active.'
+      message: 'System cookies configuration updated successfully.',
+      data: {
+        ndusCookie: runtimeNdusCookie,
+        premiumCookies: runtimePremiumCookies,
+        normalCookies: runtimeNormalCookies
+      }
     });
   } catch (error) {
-    console.error('[Admin API] Cookie update error:', error.message);
+    console.error('[Admin API] Cookie config update error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
 
 // 10. GET /api/admin/system/cookie
-// Get current system cookie status (masked for security)
+// Get current system cookies config (fallback, premium, and normal lists)
 router.get('/system/cookie', async (req, res) => {
   try {
-    const currentCookie = runtimeNdusCookie || process.env.TERABOX_NDUS_COOKIE || '';
+    const cookies = await getSystemCookies();
+    const currentCookie = cookies.fallback || process.env.TERABOX_NDUS_COOKIE || '';
     res.json({
       status: 'success',
       data: {
         hasSystemCookie: !!currentCookie,
         cookiePreview: currentCookie ? `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}` : 'NOT SET',
-        source: runtimeNdusLoaded && runtimeNdusCookie !== process.env.TERABOX_NDUS_COOKIE ? 'Firestore (live)' : 'Environment (.env)'
+        source: runtimeNdusLoaded && runtimeNdusCookie !== process.env.TERABOX_NDUS_COOKIE ? 'Firestore (live)' : 'Environment (.env)',
+        premiumCookies: cookies.premium,
+        normalCookies: cookies.normal
       }
     });
   } catch (error) {
@@ -371,6 +451,8 @@ router.get('/system/cookie', async (req, res) => {
   }
 });
 
-// Export both the router and the cookie getter
+// Export both the router and the cookie getters/helpers
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
+module.exports.getSystemCookies = getSystemCookies;
+module.exports.selectActiveCookie = selectActiveCookie;

@@ -7,7 +7,7 @@ const http = require('http');
 const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken } = require('../utils/terabox');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { getSystemNdusCookie } = require('./admin');
+const { selectActiveCookie } = require('./admin');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -48,7 +48,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
   // Determine cookie: custom cookie from request body/headers OR live system cookie from Firestore/env
   // Note: if no cookie provided, the proxy fallback in parseTeraBoxLink will still attempt resolution
-  const systemNdus = await getSystemNdusCookie();
+  const systemNdus = await selectActiveCookie(req.user);
   const activeNdus = userNdus || req.headers['x-terabox-cookie'] || systemNdus || '';
 
   try {
