@@ -468,6 +468,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
       }
     }
 
+    // Dynamically rebuild streamUrl to ensure it utilizes the updated secure tokenized Worker proxy format
+    const host = req.get('host');
+    const protocol = req.protocol;
+    const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+    videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+
     res.json({ status: 'success', data: videoData });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -504,6 +510,15 @@ router.get('/search', checkAuth(false), async (req, res) => {
         return tB - tA;
       });
     }
+
+    // Dynamically rebuild streamUrl in search lists to reflect the active Worker configuration
+    const host = req.get('host');
+    const protocol = req.protocol;
+    const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+    list = list.map(v => ({
+      ...v,
+      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
+    }));
 
     res.json({ status: 'success', data: list });
   } catch (error) {
