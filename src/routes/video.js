@@ -7,6 +7,7 @@ const http = require('http');
 const { parseTeraBoxLink } = require('../utils/terabox');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { getSystemNdusCookie } = require('./admin');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -25,7 +26,7 @@ const httpAgent = new http.Agent({
   keepAliveMsecs: 5000
 });
 
-// Default system cookie fallback from environment
+// Default system cookie — loaded from live Firestore config or env fallback
 const DEFAULT_NDUS = process.env.TERABOX_NDUS_COOKIE || '';
 
 /**
@@ -45,15 +46,10 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Share URL is required.' });
   }
 
-  // Determine cookie: custom cookie from request body/headers OR system cookie
-  const activeNdus = userNdus || req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
-
-  if (!activeNdus) {
-    return res.status(400).json({
-      status: 'error',
-      message: 'TeraBox session cookie (ndus) is missing. Set it in settings or provide a system fallback.'
-    });
-  }
+  // Determine cookie: custom cookie from request body/headers OR live system cookie from Firestore/env
+  // Note: if no cookie provided, the proxy fallback in parseTeraBoxLink will still attempt resolution
+  const systemNdus = await getSystemNdusCookie();
+  const activeNdus = userNdus || req.headers['x-terabox-cookie'] || systemNdus || '';
 
   try {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
@@ -108,7 +104,20 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     });
   } catch (error) {
     console.error('[Video API] Parse error:', error.message);
-    res.status(500).json({ status: 'error', message: error.message });
+    // Give user-friendly error messages
+    let userMsg = error.message;
+    if (error.message.includes('Session expired') || error.message.includes('cookie')) {
+      userMsg = 'TeraBox session expired. Please update your cookie in Settings or try again later.';
+    } else if (error.message.includes('Invalid') || error.message.includes('broken')) {
+      userMsg = 'Invalid TeraBox link. Please check the URL and try again.';
+    } else if (error.message.includes('deleted') || error.message.includes('expired')) {
+      userMsg = 'This share link has been deleted or has expired. Try a different link.';
+    } else if (error.message.includes('No files')) {
+      userMsg = 'No video files found in this share link.';
+    } else if (error.message.includes('timeout') || error.message.includes('ECONNRESET') || error.message.includes('ENOTFOUND')) {
+      userMsg = 'Could not reach TeraBox servers. Please try again in a moment.';
+    }
+    res.status(500).json({ status: 'error', message: userMsg });
   }
 });
 

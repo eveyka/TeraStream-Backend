@@ -5,9 +5,33 @@ const crypto = require('crypto');
 const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
+// ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
+// Allows admin to update the system TeraBox session cookie live without redeploy.
+// Loaded from Firestore on first use (if available), falls back to .env value.
+let runtimeNdusCookie = process.env.TERABOX_NDUS_COOKIE || '';
+let runtimeNdusLoaded = false;
+
+async function getSystemNdusCookie() {
+  if (!runtimeNdusLoaded) {
+    try {
+      const configDoc = await db.collection('system').doc('config').get();
+      if (configDoc.exists && configDoc.data().ndusCookie) {
+        runtimeNdusCookie = configDoc.data().ndusCookie;
+        console.log('[Admin] Loaded system ndus cookie from Firestore config.');
+      }
+    } catch (_) {}
+    runtimeNdusLoaded = true;
+  }
+  return runtimeNdusCookie;
+}
+
+// Export getter so video.js can import and use it
+module.exports.getSystemNdusCookie = getSystemNdusCookie;
+
 // Secure all admin routes
 router.use(checkAuth(true));
 router.use(restrictTo(['admin']));
+
 
 // 1. GET /api/admin/stats
 // Returns summary statistics for admin dashboard
@@ -292,4 +316,55 @@ router.put('/developers/:uid', async (req, res) => {
   }
 });
 
+// 9. PUT /api/admin/system/cookie
+// Update the global TeraBox ndus session cookie at runtime (no redeploy needed)
+router.put('/system/cookie', async (req, res) => {
+  const { ndusCookie } = req.body;
+
+  if (!ndusCookie || ndusCookie.trim().length < 10) {
+    return res.status(400).json({ status: 'error', message: 'A valid ndus cookie value is required.' });
+  }
+
+  try {
+    // Update in-memory store immediately
+    runtimeNdusCookie = ndusCookie.trim();
+    runtimeNdusLoaded = true;
+
+    // Persist to Firestore so it survives cold starts
+    await db.collection('system').doc('config').set({
+      ndusCookie: runtimeNdusCookie,
+      updatedAt: new Date(),
+      updatedBy: req.user?.email || 'admin'
+    }, { merge: true });
+
+    res.json({
+      status: 'success',
+      message: 'System TeraBox cookie updated successfully. New cookie is now active.'
+    });
+  } catch (error) {
+    console.error('[Admin API] Cookie update error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 10. GET /api/admin/system/cookie
+// Get current system cookie status (masked for security)
+router.get('/system/cookie', async (req, res) => {
+  try {
+    const currentCookie = runtimeNdusCookie || process.env.TERABOX_NDUS_COOKIE || '';
+    res.json({
+      status: 'success',
+      data: {
+        hasSystemCookie: !!currentCookie,
+        cookiePreview: currentCookie ? `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}` : 'NOT SET',
+        source: runtimeNdusLoaded && runtimeNdusCookie !== process.env.TERABOX_NDUS_COOKIE ? 'Firestore (live)' : 'Environment (.env)'
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// Export both the router and the cookie getter
 module.exports = router;
+module.exports.getSystemNdusCookie = getSystemNdusCookie;
