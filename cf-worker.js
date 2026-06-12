@@ -154,6 +154,14 @@ export default {
       responseHeaders.set('Access-Control-Allow-Headers', '*');
       responseHeaders.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
 
+      // Force inline browser playback instead of triggering file downloads
+      responseHeaders.delete('content-disposition');
+      
+      const contentType = responseHeaders.get('content-type') || '';
+      if (!contentType.startsWith('video/')) {
+        responseHeaders.set('content-type', 'video/mp4');
+      }
+
       return new Response(response.body, {
         status: response.status,
         statusText: response.statusText,
