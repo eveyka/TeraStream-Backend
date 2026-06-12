@@ -1,6 +1,5 @@
 {
   "version": 2,
-  "description": "Vercel Deployment Configuration for TeraStream-Backend",
   "builds": [
     {
       "src": "src/index.js",
