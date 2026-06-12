@@ -485,9 +485,10 @@ router.get('/details', checkAuth(false), async (req, res) => {
       ? videoData.parsedAt._seconds * 1000 
       : new Date(videoData.parsedAt).getTime();
 
-    // Check if the link has expired (4 hours limit to be safe, as TeraBox links usually expire in 8 hours)
-    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && videoData.shortUrl) {
-      console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
+    // Check if the link has expired (4 hours limit to be safe) or HLS metadata is missing
+    const isMissingMetadata = !videoData.uk || !videoData.shareid || !videoData.fs_id;
+    if (((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) || isMissingMetadata) && videoData.shortUrl) {
+      console.log(`[Details API] Video ${id} dlink is older than 4 hours or missing HLS metadata. Re-resolving link...`);
       try {
         const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
         const freshParsed = await parseTeraBoxLink(videoData.shortUrl, activeNdus);

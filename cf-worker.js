@@ -117,8 +117,14 @@ export default {
         });
       }
 
-      // If HLS quality is requested and HLS parameters are present in the token payload, fetch M3U8
-      if (quality && shortUrl && uk && shareid && fs_id) {
+      // If HLS quality is requested, resolve the playlist. If HLS fails, return error codes so Hls.js client can trigger fallback.
+      if (quality) {
+        if (!shortUrl || !uk || !shareid || !fs_id) {
+          return new Response("Missing HLS metadata in token payload. Re-parse the link.", { 
+            status: 400, 
+            headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" } 
+          });
+        }
         try {
           const type = `M3U8_AUTO_${quality}`;
           const streamingApiUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${type}`;
@@ -174,10 +180,16 @@ export default {
               }
             });
           } else {
-            console.warn(`TeraBox streaming API returned error: ${apiJson.errno || 'No URL'}. Falling back to progressive MP4.`);
+            return new Response(`TeraBox streaming API returned error: ${apiJson.errno || 'No URL'}`, {
+              status: 502,
+              headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" }
+            });
           }
         } catch (hlsErr) {
-          console.warn("HLS streaming setup failed, falling back to progressive MP4:", hlsErr.message);
+          return new Response(`HLS streaming setup failed: ${hlsErr.message}`, {
+            status: 500,
+            headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=UTF-8" }
+          });
         }
       }
 
