@@ -2,9 +2,28 @@ const express = require('express');
 const router = express.Router();
 const axios = require('axios');
 const crypto = require('crypto');
+const https = require('https');
+const http = require('http');
 const { parseTeraBoxLink } = require('../utils/terabox');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+
+// Persistent connection agents with Keep-Alive enabled
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 100,
+  maxFreeSockets: 10,
+  timeout: 60000,
+  keepAliveMsecs: 5000
+});
+
+const httpAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 100,
+  maxFreeSockets: 10,
+  timeout: 60000,
+  keepAliveMsecs: 5000
+});
 
 // Default system cookie fallback from environment
 const DEFAULT_NDUS = process.env.TERABOX_NDUS_COOKIE || '';
@@ -115,40 +134,59 @@ router.get('/stream', async (req, res) => {
   }
 
   try {
-    const response = await axios({
-      method: 'get',
-      url: dlink,
+    const parsedUrl = new URL(dlink);
+    const isHttps = parsedUrl.protocol === 'https:';
+    const requestLib = isHttps ? https : http;
+    const activeAgent = isHttps ? httpsAgent : httpAgent;
+
+    const proxyReq = requestLib.request(dlink, {
+      method: 'GET',
       headers,
-      responseType: 'stream',
-      validateStatus: (status) => status >= 200 && status < 300,
-      timeout: 30000 // 30s timeout
+      agent: activeAgent,
+      timeout: 30000
+    }, (proxyRes) => {
+      // Set response headers and status code
+      const outgoingHeaders = {
+        'content-type': proxyRes.headers['content-type'],
+        'content-length': proxyRes.headers['content-length'],
+        'content-range': proxyRes.headers['content-range'],
+        'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
+        'content-disposition': proxyRes.headers['content-disposition'],
+        'location': proxyRes.headers['location'],
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Range, Content-Type',
+        'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
+      };
+
+      // Filter out undefined headers to avoid ERR_HTTP_INVALID_HEADER_VALUE
+      Object.keys(outgoingHeaders).forEach(key => {
+        if (outgoingHeaders[key] === undefined) {
+          delete outgoingHeaders[key];
+        }
+      });
+
+      res.writeHead(proxyRes.statusCode, outgoingHeaders);
+      proxyRes.pipe(res);
     });
 
-    // Copy stream headers
-    const copyHeaders = [
-      'content-type',
-      'content-length',
-      'content-range',
-      'accept-ranges',
-      'content-disposition',
-    ];
-
-    copyHeaders.forEach((h) => {
-      const val = response.headers[h];
-      if (val) res.setHeader(h, val);
+    proxyReq.on('error', (error) => {
+      console.error('[Video Proxy] Stream error:', error.message);
+      if (!res.headersSent) {
+        res.status(500).send(`Stream proxy error: ${error.message}`);
+      }
     });
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    // Abort upstream connection immediately when browser cancels request
+    req.on('close', () => {
+      proxyReq.destroy();
+    });
 
-    res.status(response.status);
-    response.data.pipe(res);
+    proxyReq.end();
   } catch (error) {
-    console.error('[Video Proxy] Stream error:', error.message);
+    console.error('[Video Proxy] Setup error:', error.message);
     if (!res.headersSent) {
-      res.status(500).send(`Stream proxy error: ${error.message}`);
+      res.status(500).send(`Stream proxy setup error: ${error.message}`);
     }
   }
 });
@@ -336,18 +374,50 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 
 
 // 5. GET /api/video/details
-// Fetch cached video info from the system
+// Fetch cached video info from the system (re-resolves link if older than 4 hours)
 router.get('/details', checkAuth(false), async (req, res) => {
   const { id } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
-    const doc = await db.collection('videos').doc(id).get();
+    const docRef = db.collection('videos').doc(id);
+    const doc = await docRef.get();
     if (!doc.exists) {
       return res.status(404).json({ status: 'error', message: 'Video details not found' });
     }
 
-    res.json({ status: 'success', data: doc.data() });
+    let videoData = doc.data();
+    const parsedAtTime = videoData.parsedAt?._seconds 
+      ? videoData.parsedAt._seconds * 1000 
+      : new Date(videoData.parsedAt).getTime();
+
+    // Check if the link has expired (4 hours limit to be safe, as TeraBox links usually expire in 8 hours)
+    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && videoData.shortUrl) {
+      console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
+      try {
+        const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+        const freshParsed = await parseTeraBoxLink(videoData.shortUrl, activeNdus);
+        
+        const host = req.get('host');
+        const protocol = req.protocol;
+        const proxyStreamUrl = `${protocol}://${host}/api/video/stream?url=${encodeURIComponent(freshParsed.dlink)}&ndus=${encodeURIComponent(activeNdus)}`;
+
+        const updatedFields = {
+          dlink: freshParsed.dlink,
+          streamUrl: proxyStreamUrl,
+          parsedAt: new Date()
+        };
+
+        await docRef.update(updatedFields);
+        videoData = { ...videoData, ...updatedFields };
+        console.log(`[Details API] Video ${id} dlink re-resolved successfully.`);
+      } catch (err) {
+        console.warn(`[Details API] Failed to re-resolve video ${id} dlink:`, err.message);
+        // Fall back to stale cache data if re-resolution fails so the player still attempts playback
+      }
+    }
+
+    res.json({ status: 'success', data: videoData });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
   }

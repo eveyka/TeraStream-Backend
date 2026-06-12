@@ -136,6 +136,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         const response = await axios.get(currentUrl, {
           maxRedirects: 0, // Follow manual
           validateStatus: (status) => status >= 200 && status < 400,
+          timeout: 3000, // 3s fast timeout to trigger proxy fallback quickly if blocked
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Cookie": getCookieString(cookieJar),
