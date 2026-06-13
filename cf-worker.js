@@ -88,58 +88,49 @@ function fetchRange(url, baseHeaders, start, end) {
 }
 
 /**
- * TURBO PIPELINE: 
- * 1. Fetch chunk 0 first → gives us data + total size from Content-Range
- * 2. Start chunks 1-(N-1) in parallel IMMEDIATELY while streaming chunk 0 to client
- * 3. After chunk 0 finishes streaming, wait for rest (already in-flight) and stream them
- *
- * Result: Client receives first bytes with ZERO extra probe latency,
- * while all other chunks are downloaded simultaneously.
+ * DOUBLE-BUFFERED STREAM PIPELINE:
+ * - Streams the current chunk to the client immediately.
+ * - Prefetches the next chunk in parallel in the background.
+ * - Never blocks the stream on downloading the entire file (avoids high latency/throttling).
+ * - Bypasses TeraBox concurrency/rate-limiting by keeping at most 2 requests open.
  */
-async function turboPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, totalSize) {
-  // Chunk 0: rangeStart → rangeStart + FIRST_CHUNK_BYTES - 1
-  const chunk0End = Math.min(rangeEnd, rangeStart + FIRST_CHUNK_BYTES - 1);
-
-  // Kick off chunk 0 immediately
-  const chunk0Promise = fetchRange(finalUrl, teraHeaders, rangeStart, chunk0End);
-
-  // Calculate remaining chunks (1 to TURBO_CHUNKS-1) and start them in parallel
-  const remaining = rangeEnd - chunk0End;
-  let restPromises = [];
-  if (remaining > 0) {
-    const restChunks   = TURBO_CHUNKS - 1;
-    const restChunkSz  = Math.ceil(remaining / restChunks);
-    restPromises = Array.from({ length: restChunks }, (_, i) => {
-      const s = chunk0End + 1 + i * restChunkSz;
-      const e = Math.min(rangeEnd, chunk0End + 1 + (i + 1) * restChunkSz - 1);
-      if (s > rangeEnd) return null;
-      return fetchRange(finalUrl, teraHeaders, s, e);
-    }).filter(Boolean);
-  }
-
-  // Await chunk 0 (should be fast — it's already fetching)
-  const chunk0Res = await chunk0Promise;
-
-  // Create a streaming pipeline
+async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initialResponsePromise = null) {
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB sliding chunks
+  
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
 
   (async () => {
     try {
-      // Stream chunk 0 to client IMMEDIATELY
-      const r0 = chunk0Res.body.getReader();
-      while (true) {
-        const { done, value } = await r0.read();
-        if (done) break;
-        await writer.write(value);
+      let currentPos = rangeStart;
+      let nextPrefetchPromise = null;
+
+      // If we already resolved the first chunk (initial load request), reuse it
+      if (initialResponsePromise) {
+        nextPrefetchPromise = initialResponsePromise;
+        currentPos = rangeStart + FIRST_CHUNK_BYTES;
+      } else {
+        // Kick off the first chunk request
+        const firstChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
+        nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, firstChunkEnd);
+        currentPos = firstChunkEnd + 1;
       }
 
-      // By now, rest chunks have been downloading in parallel — await + stream them
-      if (restPromises.length > 0) {
-        const restResps = await Promise.all(restPromises);
-        for (const res of restResps) {
-          if (!res) continue;
-          const reader = res.body.getReader();
+      while (currentPos <= rangeEnd || nextPrefetchPromise !== null) {
+        // 1. Await the current active chunk response
+        const response = await nextPrefetchPromise;
+        nextPrefetchPromise = null;
+
+        // 2. Start prefetching the next chunk in parallel if there is more data remaining
+        if (currentPos <= rangeEnd) {
+          const nextChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
+          nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, nextChunkEnd);
+          currentPos = nextChunkEnd + 1;
+        }
+
+        // 3. Pipe the current chunk's stream bytes to the client
+        if (response && response.body) {
+          const reader = response.body.getReader();
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -148,7 +139,7 @@ async function turboPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, totalS
         }
       }
     } catch (e) {
-      console.error("[Turbo] Pipeline error:", e.message);
+      console.error("[Pipeline] Error during progressive streaming:", e.message);
     } finally {
       await writer.close().catch(() => {});
     }
@@ -156,6 +147,7 @@ async function turboPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, totalS
 
   return readable;
 }
+
 
 // ─── Share Resolver Helper ────────────────────────────────────────────────────
 
@@ -484,7 +476,7 @@ export default {
         const seekSize = seekEnd - seekStart + 1;
 
         if (seekSize >= MIN_TURBO_BYTES && totalSize > 0) {
-          const stream = await turboPipeline(finalUrl, teraH, seekStart, seekEnd, totalSize);
+          const stream = await streamPipeline(finalUrl, teraH, seekStart, seekEnd);
           const sh = new Headers();
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "seek" })).forEach(([k, v]) => sh.set(k, v));
           sh.set("content-type",   "video/mp4");
@@ -526,57 +518,10 @@ export default {
       rh.delete("content-disposition");
 
       if (totalSize >= MIN_TURBO_BYTES) {
-        // TURBO: Start streaming initRes (chunk 0) now, kick off chunks 1-15 in parallel
-        const chunk0End = Math.min(totalSize - 1, FIRST_CHUNK_BYTES - 1);
-        const remaining = totalSize - 1 - chunk0End;
-
-        // Start rest chunks in parallel RIGHT NOW while we set up streaming
-        const restChunks  = TURBO_CHUNKS - 1;
-        const restChunkSz = remaining > 0 ? Math.ceil(remaining / restChunks) : 0;
-        const restPromises = remaining > 0
-          ? Array.from({ length: restChunks }, (_, i) => {
-              const s = chunk0End + 1 + i * restChunkSz;
-              const e = Math.min(totalSize - 1, chunk0End + 1 + (i + 1) * restChunkSz - 1);
-              if (s >= totalSize) return null;
-              return fetchRange(finalUrl, teraH, s, e);
-            }).filter(Boolean)
-          : [];
-
-        // Create pipeline — stream chunk 0 immediately
-        const { readable, writable } = new TransformStream();
-        const writer = writable.getWriter();
-
-        (async () => {
-          try {
-            // Pipe chunk 0 (initRes) to client immediately
-            const r0 = initRes.body.getReader();
-            while (true) {
-              const { done, value } = await r0.read();
-              if (done) break;
-              await writer.write(value);
-            }
-            // Pipe remaining chunks (already downloading in background)
-            if (restPromises.length > 0) {
-              const resps = await Promise.all(restPromises);
-              for (const res of resps) {
-                if (!res) continue;
-                const reader = res.body.getReader();
-                while (true) {
-                  const { done, value } = await reader.read();
-                  if (done) break;
-                  await writer.write(value);
-                }
-              }
-            }
-          } catch (e) {
-            console.error("[Turbo Init] Error:", e.message);
-          } finally {
-            await writer.close().catch(() => {});
-          }
-        })();
-
+        // Start streaming initRes (chunk 0) now, kick off pre-fetching for subsequent chunks progressively
+        const stream = await streamPipeline(finalUrl, teraH, 0, totalSize - 1, Promise.resolve(initRes));
         rh.set("content-length", String(totalSize));
-        return new Response(readable, { status: 200, headers: rh });
+        return new Response(stream, { status: 200, headers: rh });
 
       } else {
         // Small file: direct stream from initRes (no turbo needed)
