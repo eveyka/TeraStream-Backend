@@ -87,6 +87,81 @@ function fetchRange(url, baseHeaders, start, end) {
   });
 }
 
+/** Retrieve resolved final redirect URL and totalSize from Cloudflare edge cache or resolve. */
+async function getMetadataWithCache(dlink, baseHeaders) {
+  const cacheKeyStr = `https://resolved-metadata-cache.local/${encodeURIComponent(cleanCacheKey(dlink))}`;
+  const cacheKey = new Request(cacheKeyStr);
+  const cache = caches.default;
+
+  try {
+    const cachedResponse = await cache.match(cacheKey);
+    if (cachedResponse) {
+      const data = await cachedResponse.json();
+      if (data && data.finalUrl && data.totalSize) {
+        console.log("[Metadata Cache] Cache HIT:", data.finalUrl, "Size:", data.totalSize);
+        return data;
+      }
+    }
+  } catch (err) {
+    console.warn("[Metadata Cache] Match failed:", err.message);
+  }
+
+  console.log("[Metadata Cache] Cache MISS. Resolving redirects...");
+  const probeH = new Headers(baseHeaders);
+  probeH.set("Range", "bytes=0-0");
+  const { response, finalUrl } = await resolveUrl(dlink, probeH);
+  if (!response) {
+    throw new Error("Failed to resolve metadata from TeraBox");
+  }
+
+  let totalSize = 0;
+  const cr = response.headers.get("content-range");
+  if (cr) {
+    const tm = cr.match(/\/(\d+)$/);
+    if (tm) totalSize = parseInt(tm[1]);
+  }
+  if (!totalSize) {
+    const cl = response.headers.get("content-length");
+    if (cl) totalSize = parseInt(cl);
+  }
+
+  const result = { finalUrl, totalSize };
+
+  if (finalUrl && totalSize > 0) {
+    try {
+      await cache.put(cacheKey, new Response(JSON.stringify(result), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=14400"
+        }
+      }));
+      console.log("[Metadata Cache] Cached resolved metadata.");
+    } catch (err) {
+      console.warn("[Metadata Cache] Put failed:", err.message);
+    }
+  }
+
+  return result;
+}
+
+/** Pre-cache metadata asynchronously on initial video request. */
+async function saveMetadataToCache(dlink, finalUrl, totalSize) {
+  if (!finalUrl || totalSize <= 0) return;
+  const cacheKeyStr = `https://resolved-metadata-cache.local/${encodeURIComponent(cleanCacheKey(dlink))}`;
+  const cache = caches.default;
+  try {
+    await cache.put(new Request(cacheKeyStr), new Response(JSON.stringify({ finalUrl, totalSize }), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": "public, max-age=14400"
+      }
+    }));
+    console.log("[Metadata Cache] Pre-cached metadata from initial request:", finalUrl);
+  } catch (err) {
+    console.warn("[Metadata Cache] Save failed:", err.message);
+  }
+}
+
 /**
  * DOUBLE-BUFFERED STREAM PIPELINE:
  * - Streams the current chunk to the client immediately.
@@ -454,7 +529,18 @@ export default {
         const isProbe = seekEndRaw !== null && (seekEndRaw - seekStart) < 65536;
         if (isProbe) {
           teraH.set("Range", clientRange);
-          const { response, finalUrl } = await resolveUrl(dlink, teraH);
+          // Optimistically check cache to avoid redirect delay on metadata probe
+          let targetUrl = dlink;
+          try {
+            const cacheKeyStr = `https://resolved-metadata-cache.local/${encodeURIComponent(cleanCacheKey(dlink))}`;
+            const cached = await caches.default.match(new Request(cacheKeyStr));
+            if (cached) {
+              const data = await cached.json();
+              if (data && data.finalUrl) targetUrl = data.finalUrl;
+            }
+          } catch (_) {}
+
+          const { response, finalUrl } = await resolveUrl(targetUrl, teraH);
           const rh = new Headers(response.headers);
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
           rh.delete("content-disposition");
@@ -462,15 +548,8 @@ export default {
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
-        // Large seek → resolve final URL, then turbo-fetch from seekStart
-        // We use a tiny range to get final URL + total size without downloading data
-        const probeH = new Headers(teraH);
-        probeH.set("Range", `bytes=${seekStart}-${seekStart}`);
-        const { response: probeRes, finalUrl } = await resolveUrl(dlink, probeH);
-
-        let totalSize = 0;
-        const cr = probeRes.headers.get("content-range");
-        if (cr) { const tm = cr.match(/\/(\d+)$/); if (tm) totalSize = parseInt(tm[1]); }
+        // Large seek → resolve final URL and size from cache or redirects
+        const { finalUrl, totalSize } = await getMetadataWithCache(dlink, teraH);
 
         const seekEnd  = seekEndRaw !== null ? seekEndRaw : (totalSize > 0 ? totalSize - 1 : seekStart + FIRST_CHUNK_BYTES);
         const seekSize = seekEnd - seekStart + 1;
@@ -486,11 +565,11 @@ export default {
           return new Response(stream, { status: 206, headers: sh });
         }
 
-        // Fallback: small seek, direct pass-through
+        // Fallback: small seek, direct pass-through using pre-resolved URL (avoids redirect latency)
         teraH.set("Range", clientRange);
-        const { response: sr, finalUrl: sf } = await resolveUrl(dlink, teraH);
+        const sr = await fetch(finalUrl, { headers: teraH });
         const srh = new Headers(sr.headers);
-        Object.entries(corsHeaders({ "X-Final-URL": sf })).forEach(([k, v]) => srh.set(k, v));
+        Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
         srh.delete("content-disposition");
         if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
         return new Response(sr.body, { status: sr.status, headers: srh });
@@ -508,6 +587,11 @@ export default {
       if (!totalSize) {
         const cl = initRes.headers.get("content-length");
         if (cl) totalSize = parseInt(cl);
+      }
+
+      // Pre-cache resolved metadata in background for instant seeking
+      if (finalUrl && totalSize > 0) {
+        ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, totalSize));
       }
 
       const rh = new Headers();
