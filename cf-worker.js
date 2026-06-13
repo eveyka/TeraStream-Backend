@@ -16,6 +16,27 @@
  * 5. Configure STREAM_PROXY_URL on your Vercel/production backend.
  */
 
+// Helper to generate a clean, static cache key by removing dynamic signatures
+// while keeping the unique file path (MD5) and file ID (fid).
+function getCleanCacheKey(targetUrl) {
+  try {
+    const url = new URL(targetUrl);
+    const pathname = url.pathname;
+    const fid = url.searchParams.get("fid") || "";
+    // Standard TeraBox format: /file/md5hash
+    if (pathname && pathname.startsWith("/file/")) {
+      return `${url.origin}${pathname}?fid=${fid}`;
+    }
+    // Alternate Baidu PCS format
+    if (pathname && pathname.includes("/pcs/")) {
+      return `${url.origin}${pathname}?fid=${fid}`;
+    }
+    return targetUrl;
+  } catch (_) {
+    return targetUrl;
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     // 1. Handle CORS Preflight Options Request
@@ -134,7 +155,7 @@ export default {
           fetchOptions.cf = {
             cacheEverything: true,
             cacheTtl: 28800,
-            cacheKey: currentUrl,
+            cacheKey: getCleanCacheKey(currentUrl),
           };
         }
 
