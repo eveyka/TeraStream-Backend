@@ -136,7 +136,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
     if (isSessionExpired) {
       userMsg = 'TeraBox session expired. Please update your cookie in Settings or try again later.';
-      statusCode = 401;
+      statusCode = 403;
     } else if (error.message.includes('Invalid') || error.message.includes('broken')) {
       userMsg = 'Invalid TeraBox link. Please check the URL and try again.';
       statusCode = 400;
