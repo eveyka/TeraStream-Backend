@@ -155,16 +155,36 @@ app.get(['/', '/stream'], async (req, res) => {
     }
   }
 
-  // Handle standard HTTP Range request
+  // Handle standard HTTP Range request (non-video parsing or segment fetches)
   const rangeHeader = req.headers.range;
   if (!rangeHeader) {
-    // Return full file headers
-    res.writeHead(200, {
-      'Content-Length': totalSize,
-      'Content-Type': contentType,
-      'Accept-Ranges': 'bytes'
-    });
-    return res.end();
+    console.log(`[Full Fetch Request] URL: ${dlink}`);
+    try {
+      const isHttps = dlink.startsWith('https:');
+      const response = await axios.get(dlink, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Referer': 'https://www.terabox.com/',
+          'Cookie': ndus ? `ndus=${ndus};` : ''
+        },
+        responseType: 'arraybuffer',
+        httpsAgent: isHttps ? httpsAgent : undefined,
+        httpAgent: !isHttps ? httpAgent : undefined,
+        timeout: 15000
+      });
+
+      res.writeHead(200, {
+        'Content-Length': response.data.length,
+        'Content-Type': response.headers['content-type'] || 'text/html',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': 'X-Final-URL',
+        'X-Final-URL': response.request?.res?.responseUrl || dlink
+      });
+      return res.end(Buffer.from(response.data));
+    } catch (err) {
+      console.error("[Full Fetch Error]:", err.message);
+      return res.status(500).send("Error fetching content");
+    }
   }
 
   const parts = rangeHeader.replace(/bytes=/, "").split("-");
