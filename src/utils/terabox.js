@@ -99,6 +99,32 @@ function getCookieString(cookieJar) {
 }
 
 /**
+ * Helper to fetch a URL through the custom Cloudflare Worker proxy.
+ */
+async function fetchViaProxy(targetUrl, ndus) {
+  const customProxy = process.env.STREAM_PROXY_URL || '';
+  if (!customProxy) {
+    throw new Error("Proxy URL not configured");
+  }
+  
+  const tokenPayload = JSON.stringify({ dlink: targetUrl, ndus });
+  const token = encryptStreamToken(tokenPayload);
+  const proxyUrl = `${customProxy.replace(/\/$/, '')}?token=${encodeURIComponent(token)}`;
+  
+  const response = await axios.get(proxyUrl, {
+    timeout: 15000,
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+  });
+  
+  return {
+    data: response.data,
+    finalUrl: response.headers['x-final-url'] || targetUrl
+  };
+}
+
+/**
  * Parses a TeraBox share link and extracts metadata & download link.
  * @param {string} shareUrl - The TeraBox share link.
  * @param {string} ndus - The user or default ndus session cookie.
@@ -114,11 +140,22 @@ async function parseTeraBoxLink(shareUrl, ndus) {
     throw new Error("Invalid TeraBox share link format. Make sure it contains /s/ or surl=");
   }
 
+  // Declare variables in the function scope so they are preserved in the catch block!
+  let jsToken = "";
+  let logid = "";
+  let sign = "";
+  let timestamp = "";
+  let uk = "";
+
   try {
-    const fullToken = extractFullToken(shareUrl) || shorturl;
-    const parsedShare = new URL(shareUrl);
-    const host = parsedShare.host || 'www.terabox.app';
-    let currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${fullToken}`;
+    let currentUrl = shareUrl;
+    if (shareUrl.includes('/s/')) {
+      const fullToken = extractFullToken(shareUrl) || shorturl;
+      const parsedShare = new URL(shareUrl);
+      const host = parsedShare.host || 'www.terabox.app';
+      currentUrl = `${parsedShare.protocol || 'https:'}//${host}/s/${fullToken}`;
+    }
+    
     let redirectCount = 0;
     let lastHtml = "";
     let lastResponseUrl = currentUrl;
@@ -130,53 +167,56 @@ async function parseTeraBoxLink(shareUrl, ndus) {
 
     console.log(`[Parser] Starting standard parsing for shorturl: ${shorturl}`);
 
-    // Fetch the sharing page by following redirects manually to propagate cookies
-    while (redirectCount < 5) {
-      console.log(`[Parser] Redirect ${redirectCount}: ${currentUrl}`);
-      try {
-        const response = await axios.get(currentUrl, {
-          maxRedirects: 0, // Follow manual
-          validateStatus: (status) => status >= 200 && status < 400,
-          timeout: 3000, // 3s fast timeout to trigger proxy fallback quickly if blocked
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Cookie": getCookieString(cookieJar),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9"
+    const customProxy = process.env.STREAM_PROXY_URL || '';
+    
+    if (customProxy) {
+      console.log(`[Parser] Routing page fetch through worker proxy: ${customProxy}`);
+      const proxyResult = await fetchViaProxy(currentUrl, ndus);
+      lastHtml = proxyResult.data;
+      lastResponseUrl = proxyResult.finalUrl;
+    } else {
+      // Fetch the sharing page by following redirects manually to propagate cookies
+      while (redirectCount < 5) {
+        console.log(`[Parser] Redirect ${redirectCount}: ${currentUrl}`);
+        try {
+          const response = await axios.get(currentUrl, {
+            maxRedirects: 0, // Follow manual
+            validateStatus: (status) => status >= 200 && status < 400,
+            timeout: 3000, // 3s fast timeout to trigger proxy fallback quickly if blocked
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              "Cookie": getCookieString(cookieJar),
+              "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9"
+            }
+          });
+
+          lastResponseUrl = currentUrl;
+          parseSetCookie(response.headers['set-cookie'], cookieJar);
+
+          if (response.status >= 300 && response.status < 400) {
+            let location = response.headers.location;
+            if (!location) break;
+
+            if (location.startsWith("/")) {
+              const parsedCurrent = new URL(currentUrl);
+              location = `${parsedCurrent.origin}${location}`;
+            }
+
+            currentUrl = location;
+            redirectCount++;
+          } else {
+            lastHtml = response.data;
+            break;
           }
-        });
-
-        lastResponseUrl = currentUrl;
-        parseSetCookie(response.headers['set-cookie'], cookieJar);
-
-        if (response.status >= 300 && response.status < 400) {
-          let location = response.headers.location;
-          if (!location) break;
-
-          if (location.startsWith("/")) {
-            const parsedCurrent = new URL(currentUrl);
-            location = `${parsedCurrent.origin}${location}`;
-          }
-
-          currentUrl = location;
-          redirectCount++;
-        } else {
-          lastHtml = response.data;
+        } catch (err) {
+          console.error(`[Parser] Redirect loop error:`, err.message);
           break;
         }
-      } catch (err) {
-        console.error(`[Parser] Redirect loop error:`, err.message);
-        break;
       }
     }
 
     // Extract jsToken, logid, and streaming parameters from page html
-    let jsToken = "";
-    let logid = "";
-    let sign = "";
-    let timestamp = "";
-    let uk = "";
-
     if (lastHtml) {
       jsToken = findBetween(lastHtml, "fn%28%22", "%22%29") || findBetween(lastHtml, 'fn("', '")') || "";
       if (!jsToken) {
@@ -233,17 +273,23 @@ async function parseTeraBoxLink(shareUrl, ndus) {
 
     console.log(`[Parser] Fetching files list from: ${apiEndpoint}`);
 
-    const apiResponse = await axios.get(apiEndpoint, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Cookie": getCookieString(cookieJar),
-        "Referer": lastResponseUrl, // Referer matching the final loaded page URL
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9"
-      }
-    });
-
-    const apiData = apiResponse.data;
+    let apiData;
+    if (customProxy) {
+      console.log(`[Parser] Routing API list fetch through worker proxy: ${customProxy}`);
+      const proxyResult = await fetchViaProxy(apiEndpoint, ndus);
+      apiData = typeof proxyResult.data === 'string' ? JSON.parse(proxyResult.data) : proxyResult.data;
+    } else {
+      const apiResponse = await axios.get(apiEndpoint, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Cookie": getCookieString(cookieJar),
+          "Referer": lastResponseUrl, // Referer matching the final loaded page URL
+          "Accept": "application/json, text/plain, */*",
+          "Accept-Language": "en-US,en;q=0.9"
+        }
+      });
+      apiData = apiResponse.data;
+    }
     const errno = apiData.errno ?? apiData.code ?? -1;
 
     if (errno !== 0) {
@@ -281,13 +327,47 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       ? file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || ""
       : "";
 
+    let shareid = apiData.share_id || apiData.shareid || "";
+    if (!uk && apiData.uk) uk = String(apiData.uk);
+    if (!timestamp && apiData.server_time) timestamp = String(apiData.server_time);
+
+    // If direct download link (dlink) is not found in standard share response list (often happens for guests/expired sessions)
+    // we query the fallback proxy to obtain the dlink, and merge it with our extracted page metadata!
+    if (!file.dlink) {
+      console.warn("[Parser] Direct download link (dlink) not found in standard list response. Invoking proxy fallback to resolve dlink...");
+      try {
+        const proxyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
+        const proxyResponse = await axios.get(proxyUrl, {
+          headers: {
+            "Cookie": `ndus=${ndus};`,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+          }
+        });
+        
+        const upstream = proxyResponse.data?.upstream || proxyResponse.data?.data;
+        if (upstream && (upstream.errno ?? upstream.code ?? -1) === 0 && upstream.list && upstream.list.length > 0) {
+          let proxyFile = upstream.list.find((f) => {
+            const nameLower = (f.server_filename || "").toLowerCase();
+            return videoExtensions.some((ext) => nameLower.endsWith(ext));
+          });
+          if (!proxyFile) proxyFile = upstream.list[0];
+          
+          if (proxyFile.dlink) {
+            console.log("[Parser] Successfully resolved missing dlink via proxy fallback.");
+            file.dlink = proxyFile.dlink;
+            if (!uk && upstream.uk) uk = String(upstream.uk);
+            if (!shareid && (upstream.shareid || upstream.share_id)) shareid = upstream.shareid || upstream.share_id;
+            if (!timestamp && upstream.server_time) timestamp = String(upstream.server_time);
+          }
+        }
+      } catch (fallbackErr) {
+        console.warn("[Parser] Proxy fallback dlink resolution failed:", fallbackErr.message);
+      }
+    }
+
     if (!file.dlink) {
       throw new Error("Direct download link (dlink) not found in TeraBox response.");
     }
-
-    const shareid = apiData.share_id || apiData.shareid || "";
-    if (!uk && apiData.uk) uk = String(apiData.uk);
-    if (!timestamp && apiData.server_time) timestamp = String(apiData.server_time);
 
     return {
       title: file.server_filename || "Unknown Video.mp4",
@@ -298,7 +378,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       fs_id: file.fs_id || file.fid || "",
       jsToken,
       logid,
-      shareid,
+      shareid: String(shareid),
       uk: uk || String(apiData.uk || ""),
       sign,
       timestamp: timestamp || String(apiData.server_time || "")
@@ -364,12 +444,12 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         dlink: file.dlink,
         shortUrl: shorturl,
         fs_id: file.fs_id || file.fid || "",
-        jsToken: "",
-        logid: "",
-        shareid,
-        uk: String(ukVal),
-        sign: "", // Proxy does not return sign
-        timestamp: String(timeVal)
+        jsToken: jsToken || "",
+        logid: logid || "",
+        shareid: String(shareid),
+        uk: String(ukVal || uk),
+        sign: sign || "", // Keep the standard parsed sign if available!
+        timestamp: String(timestamp || timeVal) // Keep standard timestamp if available!
       };
     } catch (proxyErr) {
       console.error(`[Parser] Proxy fallback also failed:`, proxyErr.message);

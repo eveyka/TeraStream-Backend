@@ -211,14 +211,22 @@ export default {
       responseHeaders.set('Access-Control-Allow-Origin', '*');
       responseHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
       responseHeaders.set('Access-Control-Allow-Headers', '*');
-      responseHeaders.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+      responseHeaders.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, X-Final-URL');
+      responseHeaders.set('X-Final-URL', currentUrl);
 
-      // Force inline browser playback instead of triggering file downloads
-      responseHeaders.delete('content-disposition');
-      
+      // Force inline browser playback instead of triggering file downloads for video segments/files
       const contentType = responseHeaders.get('content-type') || '';
-      if (!contentType.startsWith('video/')) {
-        responseHeaders.set('content-type', isHLSSegment ? 'video/mp2t' : 'video/mp4');
+      const isHtml = contentType.includes('text/html');
+      const isJson = contentType.includes('application/json');
+      const isText = contentType.includes('text/plain') || contentType.includes('text/javascript');
+
+      if (isHtml || isJson || isText) {
+        // Keep original content-type for HTML, JSON, and text
+      } else {
+        responseHeaders.delete('content-disposition');
+        if (!contentType.startsWith('video/')) {
+          responseHeaders.set('content-type', isHLSSegment ? 'video/mp2t' : 'video/mp4');
+        }
       }
 
       // If HLS segment was successfully fetched (200 OK), store it in cache asynchronously
