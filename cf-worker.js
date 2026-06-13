@@ -171,6 +171,8 @@ export default {
     const reqUrl    = new URL(request.url);
     const token     = reqUrl.searchParams.get("token");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
+    const isDownload = reqUrl.searchParams.get("download") === "true";
+    const fileName  = reqUrl.searchParams.get("file_name") || "video.mp4";
 
     if (!token) {
       return new Response("Missing token", { status: 400, headers: corsHeaders() });
@@ -202,8 +204,13 @@ export default {
           const { response, finalUrl } = await resolveUrl(dlink, teraH);
           const rh = new Headers(response.headers);
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
-          rh.delete("content-disposition");
-          if (!rh.get("content-type")?.startsWith("video/")) rh.set("content-type", "video/mp4");
+          if (isDownload) {
+            rh.set("content-type", "application/octet-stream");
+            rh.set("content-disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+          } else {
+            rh.delete("content-disposition");
+            if (!rh.get("content-type")?.startsWith("video/")) rh.set("content-type", "video/mp4");
+          }
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
@@ -224,7 +231,12 @@ export default {
           const stream = await turboPipeline(finalUrl, teraH, seekStart, seekEnd, totalSize);
           const sh = new Headers();
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "seek" })).forEach(([k, v]) => sh.set(k, v));
-          sh.set("content-type",   "video/mp4");
+          if (isDownload) {
+            sh.set("content-type", "application/octet-stream");
+            sh.set("content-disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+          } else {
+            sh.set("content-type", "video/mp4");
+          }
           sh.set("accept-ranges",  "bytes");
           sh.set("content-range",  `bytes ${seekStart}-${seekEnd}/${totalSize}`);
           sh.set("content-length", String(seekSize));
@@ -236,8 +248,13 @@ export default {
         const { response: sr, finalUrl: sf } = await resolveUrl(dlink, teraH);
         const srh = new Headers(sr.headers);
         Object.entries(corsHeaders({ "X-Final-URL": sf })).forEach(([k, v]) => srh.set(k, v));
-        srh.delete("content-disposition");
-        if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
+        if (isDownload) {
+          srh.set("content-type", "application/octet-stream");
+          srh.set("content-disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+        } else {
+          srh.delete("content-disposition");
+          if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
+        }
         return new Response(sr.body, { status: sr.status, headers: srh });
       }
 
@@ -258,9 +275,14 @@ export default {
       const rh = new Headers();
       Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": totalSize >= MIN_TURBO_BYTES ? "enabled" : "disabled" }))
         .forEach(([k, v]) => rh.set(k, v));
-      rh.set("content-type",  "video/mp4");
+      if (isDownload) {
+        rh.set("content-type", "application/octet-stream");
+        rh.set("content-disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+      } else {
+        rh.set("content-type", "video/mp4");
+        rh.delete("content-disposition");
+      }
       rh.set("accept-ranges", "bytes");
-      rh.delete("content-disposition");
 
       if (totalSize >= MIN_TURBO_BYTES) {
         // TURBO: Start streaming initRes (chunk 0) now, kick off chunks 1-15 in parallel
