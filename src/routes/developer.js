@@ -115,6 +115,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
     const videoCache = {
       id: videoId,
       shortUrl: parsedData.shortUrl,
+      rawUrl: url,
       fs_id: parsedData.fs_id || "",
       title: parsedData.title,
       size: parsedData.size,
@@ -135,6 +136,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
       await videoRef.set(videoCache);
     } else {
       await videoRef.update({
+        rawUrl: url,
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
         parsedAt: new Date()
@@ -145,6 +147,8 @@ router.get('/parse', checkApiKey, async (req, res) => {
       status: 'success',
       data: {
         id: videoId,
+        shortUrl: parsedData.shortUrl,
+        rawUrl: url,
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: parsedData.thumbnail,

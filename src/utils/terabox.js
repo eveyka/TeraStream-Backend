@@ -8,6 +8,12 @@ const crypto = require('crypto');
  * @returns {string|null}
  */
 function extractShortUrl(rawUrl) {
+  if (!rawUrl) return null;
+  // If it's already a short token (does not contain slashes or protocol)
+  if (!rawUrl.includes("://") && !rawUrl.includes("/")) {
+    if (rawUrl.startsWith("1")) return rawUrl.substring(1);
+    return rawUrl;
+  }
   try {
     const parsed = new URL(rawUrl);
     let shorturl = null;

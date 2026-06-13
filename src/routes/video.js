@@ -71,6 +71,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const videoCache = {
       id: videoId,
       shortUrl: parsedData.shortUrl,
+      rawUrl: url,
       fs_id: parsedData.fs_id || "",
       title: parsedData.title,
       size: parsedData.size,
@@ -97,6 +98,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     } else {
       // update dlink and streamUrl in case they expired
       await videoRef.update({
+        rawUrl: url,
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
@@ -112,6 +114,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       status: 'success',
       data: {
         id: videoId,
+        shortUrl: parsedData.shortUrl,
+        rawUrl: url,
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: parsedData.thumbnail,
@@ -512,12 +516,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
       : new Date(videoData.parsedAt).getTime();
 
     // Check if the link has expired (4 hours limit to be safe, as TeraBox links usually expire in 8 hours)
-    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && videoData.shortUrl) {
+    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && (videoData.rawUrl || videoData.shortUrl)) {
       console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
       try {
         const systemNdus = await selectActiveCookie(req.user);
         const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
-        const freshParsed = await parseTeraBoxLink(videoData.shortUrl, activeNdus);
+        const freshParsed = await parseTeraBoxLink(videoData.rawUrl || videoData.shortUrl, activeNdus);
         
         const host = req.get('host');
         const protocol = req.protocol;
