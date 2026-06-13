@@ -419,12 +419,28 @@ router.get('/system/cookie', async (req, res) => {
   try {
     const cookies = await getSystemCookies();
     const currentCookie = cookies.fallback || '';
+    
+    // Determine active cookie preview and status based on both fallback and pools
+    const hasPremium = cookies.premium.length > 0;
+    const hasNormal = cookies.normal.length > 0;
+    const hasSystemCookie = !!currentCookie || hasPremium || hasNormal;
+    
+    let cookiePreview = 'NOT SET';
+    if (currentCookie) {
+      cookiePreview = `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}`;
+    } else if (hasPremium || hasNormal) {
+      const parts = [];
+      if (hasPremium) parts.push(`${cookies.premium.length} Premium`);
+      if (hasNormal) parts.push(`${cookies.normal.length} Normal`);
+      cookiePreview = `Pool (${parts.join(', ')})`;
+    }
+
     res.json({
       status: 'success',
       data: {
-        hasSystemCookie: !!currentCookie,
-        cookiePreview: currentCookie ? `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}` : 'NOT SET',
-        source: currentCookie ? 'Firestore (live)' : 'NOT SET',
+        hasSystemCookie,
+        cookiePreview,
+        source: hasSystemCookie ? 'Firestore (live)' : 'NOT SET',
         premiumCookies: cookies.premium,
         normalCookies: cookies.normal
       }
