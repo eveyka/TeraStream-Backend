@@ -610,16 +610,20 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     try {
       const docRef = db.collection('videos').doc(id);
       const videoDoc = await docRef.get();
-      const videoData = videoDoc.data();
-      
-      const systemNdus = await selectActiveCookie(req.user);
-      const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
-      
-      const host = req.get('host');
-      const protocol = getProtocol(req);
-      const fallbackUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
-      
-      return res.redirect(302, fallbackUrl);
+      if (videoDoc.exists) {
+        const videoData = videoDoc.data();
+        
+        const systemNdus = await selectActiveCookie(req.user);
+        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+        
+        const host = req.get('host');
+        const protocol = getProtocol(req);
+        const fallbackUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+        
+        return res.redirect(302, fallbackUrl);
+      } else {
+        res.status(404).send('#EXTM3U\n#ERROR: Video details not found in database');
+      }
     } catch (_) {
       res.status(500).send(`#EXTM3U\n#ERROR: ${error.message}`);
     }
