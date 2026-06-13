@@ -121,38 +121,29 @@ app.get(['/', '/stream'], async (req, res) => {
   }
   cache[sessionKey].lastAccess = Date.now();
 
-  // 1. Fetch HEAD to get content-length/total size of the video
+  // 1. Fetch metadata using a fast range GET request (0-0 bytes)
   let totalSize = 0;
   let contentType = 'video/mp4';
   try {
-    const headRes = await axios.head(dlink, {
+    const sizeRes = await axios.get(dlink, {
       headers: {
+        'Range': 'bytes=0-0',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Referer': 'https://www.terabox.com/',
         'Cookie': ndus ? `ndus=${ndus};` : ''
-      }
+      },
+      timeout: 8000
     });
-    totalSize = parseInt(headRes.headers['content-length'] || '0');
-    contentType = headRes.headers['content-type'] || 'video/mp4';
-  } catch (err) {
-    console.warn("[HEAD Error] Fallback to GET range 0-0:", err.message);
-    try {
-      const sizeRes = await axios.get(dlink, {
-        headers: {
-          'Range': 'bytes=0-0',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Referer': 'https://www.terabox.com/',
-          'Cookie': ndus ? `ndus=${ndus};` : ''
-        }
-      });
-      const contentRange = sizeRes.headers['content-range'];
-      if (contentRange) {
-        totalSize = parseInt(contentRange.split('/')[1]);
-      }
-      contentType = sizeRes.headers['content-type'] || 'video/mp4';
-    } catch (_) {
-      return res.status(500).send("Could not retrieve file metadata from TeraBox");
+    const contentRange = sizeRes.headers['content-range'];
+    if (contentRange) {
+      totalSize = parseInt(contentRange.split('/')[1]);
+    } else {
+      totalSize = parseInt(sizeRes.headers['content-length'] || '0');
     }
+    contentType = sizeRes.headers['content-type'] || 'video/mp4';
+  } catch (err) {
+    console.error("[Metadata Fetch Error]:", err.message);
+    return res.status(500).send("Could not retrieve file metadata from TeraBox: " + err.message);
   }
 
   // Handle standard HTTP Range request (non-video parsing or segment fetches)
