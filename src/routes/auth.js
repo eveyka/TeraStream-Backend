@@ -38,7 +38,7 @@ router.post('/register', async (req, res) => {
       username,
       email,
       avatarUrl: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(username)}`,
-      role: 'user', // default role
+      role: email === 'jupiterbania472@gmail.com' ? 'admin' : 'user', // default role
       joinedAt: new Date(),
       status: 'active',
       stats: {
@@ -87,12 +87,15 @@ router.post('/login', async (req, res) => {
           username: email.split('@')[0],
           email,
           avatarUrl: `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(email)}`,
-          role: email.includes('admin') ? 'admin' : 'user',
+          role: (email.includes('admin') || email === 'jupiterbania472@gmail.com') ? 'admin' : 'user',
           joinedAt: new Date(),
           status: 'active',
           stats: { streamsCount: 0, downloadsCount: 0 }
         };
         await db.collection('users').doc(mockUid).set(matchedUser);
+      } else if (email === 'jupiterbania472@gmail.com' && matchedUser.role !== 'admin') {
+        matchedUser.role = 'admin';
+        await db.collection('users').doc(matchedUser.uid).update({ role: 'admin' });
       }
 
       if (matchedUser.status === 'banned') {
@@ -141,6 +144,11 @@ router.post('/login', async (req, res) => {
     }
 
     const profile = userDoc.data();
+    if (profile.email === 'jupiterbania472@gmail.com' && profile.role !== 'admin') {
+      profile.role = 'admin';
+      await db.collection('users').doc(localId).update({ role: 'admin' });
+    }
+
     if (profile.status === 'banned') {
       return res.status(403).json({ status: 'error', message: 'Your account has been banned.' });
     }
@@ -200,7 +208,7 @@ router.post('/google', async (req, res) => {
         username,
         email,
         avatarUrl: decodedToken.picture || `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(username)}`,
-        role: 'user',
+        role: email === 'jupiterbania472@gmail.com' ? 'admin' : 'user',
         joinedAt: new Date(),
         status: 'active',
         stats: { streamsCount: 0, downloadsCount: 0 }
@@ -208,6 +216,10 @@ router.post('/google', async (req, res) => {
       await userRef.set(profile);
     } else {
       profile = userDoc.data();
+      if (profile.email === 'jupiterbania472@gmail.com' && profile.role !== 'admin') {
+        profile.role = 'admin';
+        await userRef.update({ role: 'admin' });
+      }
     }
 
     if (profile.status === 'banned') {
