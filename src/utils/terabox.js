@@ -57,7 +57,6 @@ function extractFullToken(rawUrl) {
  * Helper to find substring between start and end delimiters.
  */
 function findBetween(str, startDelim, endDelim) {
-  if (typeof str !== 'string') return null;
   const startIdx = str.indexOf(startDelim);
   if (startIdx === -1) return null;
   const afterStart = startIdx + startDelim.length;
@@ -219,9 +218,6 @@ async function parseTeraBoxLink(shareUrl, ndus) {
 
     // Extract jsToken, logid, and streaming parameters from page html
     if (lastHtml) {
-      if (typeof lastHtml !== 'string') {
-        lastHtml = typeof lastHtml === 'object' ? JSON.stringify(lastHtml) : String(lastHtml);
-      }
       jsToken = findBetween(lastHtml, "fn%28%22", "%22%29") || findBetween(lastHtml, 'fn("', '")') || "";
       if (!jsToken) {
         const jsMatch = lastHtml.match(/fn\(\"([^\"]+)\"\)/) || lastHtml.match(/fn%28%22([^%]+)%22%29/);
