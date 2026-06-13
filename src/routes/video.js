@@ -132,7 +132,9 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       error.message.includes('need verify') || 
       error.message.includes('4000020') || 
       error.message.includes('400141') || 
-      error.message.includes('upstream_empty');
+      error.message.includes('upstream_empty') ||
+      error.message.includes('dlink') ||
+      error.message.includes('Direct download link');
 
     if (isSessionExpired) {
       userMsg = 'TeraBox session expired. Please update your cookie in Settings or try again later.';
