@@ -124,18 +124,33 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     console.error('[Video API] Parse error:', error.message);
     // Give user-friendly error messages
     let userMsg = error.message;
-    if (error.message.includes('Session expired') || error.message.includes('cookie')) {
+    let statusCode = 500;
+    
+    const isSessionExpired = 
+      error.message.includes('Session expired') || 
+      error.message.includes('cookie') || 
+      error.message.includes('need verify') || 
+      error.message.includes('4000020') || 
+      error.message.includes('400141') || 
+      error.message.includes('upstream_empty');
+
+    if (isSessionExpired) {
       userMsg = 'TeraBox session expired. Please update your cookie in Settings or try again later.';
+      statusCode = 401;
     } else if (error.message.includes('Invalid') || error.message.includes('broken')) {
       userMsg = 'Invalid TeraBox link. Please check the URL and try again.';
+      statusCode = 400;
     } else if (error.message.includes('deleted') || error.message.includes('expired')) {
       userMsg = 'This share link has been deleted or has expired. Try a different link.';
+      statusCode = 410;
     } else if (error.message.includes('No files')) {
       userMsg = 'No video files found in this share link.';
+      statusCode = 404;
     } else if (error.message.includes('timeout') || error.message.includes('ECONNRESET') || error.message.includes('ENOTFOUND')) {
       userMsg = 'Could not reach TeraBox servers. Please try again in a moment.';
+      statusCode = 503;
     }
-    res.status(500).json({ status: 'error', message: userMsg });
+    res.status(statusCode).json({ status: 'error', message: userMsg });
   }
 });
 

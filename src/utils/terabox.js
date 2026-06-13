@@ -453,7 +453,13 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       };
     } catch (proxyErr) {
       console.error(`[Parser] Proxy fallback also failed:`, proxyErr.message);
-      throw err; // throw the original error if fallback also failed
+      const details = proxyErr.response?.data?.details || proxyErr.response?.data;
+      if (details && (details.errmsg || details.error)) {
+        const errMsg = details.errmsg || details.error;
+        const errNo = details.errno || details.code || '';
+        throw new Error(`${errMsg} (${errNo})`);
+      }
+      throw new Error(`Proxy fallback failed: ${proxyErr.message}`);
     }
   }
 }
