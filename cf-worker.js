@@ -15,7 +15,7 @@
 
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
-const FIRST_CHUNK_BYTES = 4 * 1024 * 1024;      // 4 MB — first chunk for instant playback start
+const FIRST_CHUNK_BYTES = 1.5 * 1024 * 1024;    // 1.5 MB — smaller first chunk for hyper speed playback start
 const MIN_TURBO_BYTES   = 2 * 1024 * 1024;      // Files > 2 MB use turbo
 const CACHE_TTL         = 28800;                 // 8 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
