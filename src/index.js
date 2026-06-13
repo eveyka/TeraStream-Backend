@@ -19,6 +19,9 @@ const developerRoutes = require('./routes/developer');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// Trust reverse proxy headers (e.g. Vercel, Cloudflare, Nginx)
+app.set('trust proxy', true);
+
 // MORGAN LOGGER
 app.use(morgan('dev'));
 

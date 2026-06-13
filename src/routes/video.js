@@ -38,6 +38,11 @@ function getVideoId(fs_id, shortUrl) {
   return crypto.createHash('md5').update(uniqueKey).digest('hex');
 }
 
+// Helper to get request protocol, respecting proxy forwarding headers
+function getProtocol(req) {
+  return req.headers['x-forwarded-proto'] || req.protocol || 'https';
+}
+
 // 1. POST /api/video/parse
 // Parses a TeraBox share link
 router.post('/parse', checkAuth(false), async (req, res) => {
@@ -58,7 +63,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
-    const protocol = req.protocol;
+    const protocol = getProtocol(req);
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
@@ -489,7 +494,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     // Dynamically rebuild streamUrl and hlsMasterUrl to ensure it utilizes the updated secure tokenized Worker proxy format
     const host = req.get('host');
-    const protocol = req.protocol;
+    const protocol = getProtocol(req);
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
     videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
     videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
@@ -533,7 +538,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
 
     // Dynamically rebuild streamUrl in search lists to reflect the active Worker configuration
     const host = req.get('host');
-    const protocol = req.protocol;
+    const protocol = getProtocol(req);
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
     list = list.map(v => ({
       ...v,
@@ -557,7 +562,7 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
     }
 
     const host = req.get('host');
-    const protocol = req.protocol;
+    const protocol = getProtocol(req);
     const masterPlaylist = generateMasterPlaylist(protocol, host, id);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
@@ -589,7 +594,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
     const host = req.get('host');
-    const protocol = req.protocol;
+    const protocol = getProtocol(req);
 
     const rewrittenPlaylist = await fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol, host);
 
@@ -611,7 +616,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
       
       const host = req.get('host');
-      const protocol = req.protocol;
+      const protocol = getProtocol(req);
       const fallbackUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
       
       return res.redirect(302, fallbackUrl);
