@@ -555,6 +555,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
     videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
     videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
+    videoData.activeCookie = activeNdus;
 
     res.json({ status: 'success', data: videoData });
   } catch (error) {
