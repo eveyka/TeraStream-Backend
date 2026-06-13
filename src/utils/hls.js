@@ -42,20 +42,34 @@ async function fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol,
   // Construct TeraBox share streaming API endpoint
   const teraStreamingUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${quality}&timestamp=${timestamp}&sign=${encodeURIComponent(sign)}&channel=0&clienttype=0&web=1`;
 
-  console.log(`[HLS Utility] Fetching raw playlist from TeraBox for quality ${quality}:`, teraStreamingUrl);
+  // Determine proxy configuration
+  const customProxy = process.env.STREAM_PROXY_URL || '';
+  let streamBaseUrl = `${protocol}://${host}/api/video/stream`;
+  let finalFetchUrl = teraStreamingUrl;
 
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Referer': 'https://www.terabox.com/',
   };
 
-  if (activeNdus) {
-    headers['Cookie'] = `ndus=${activeNdus}; lang=en;`;
+  if (customProxy) {
+    streamBaseUrl = customProxy.replace(/\/$/, '');
+    
+    // Encrypt the streaming API URL to route it through the CF Worker proxy
+    const tokenPayload = JSON.stringify({ dlink: teraStreamingUrl, ndus: activeNdus });
+    const token = encryptStreamToken(tokenPayload);
+    finalFetchUrl = `${streamBaseUrl}?token=${encodeURIComponent(token)}&file_name=playlist.m3u8`;
+  } else {
+    if (activeNdus) {
+      headers['Cookie'] = `ndus=${activeNdus}; lang=en;`;
+    }
   }
 
-  const response = await axios.get(teraStreamingUrl, {
+  console.log(`[HLS Utility] Fetching raw playlist from:`, finalFetchUrl);
+
+  const response = await axios.get(finalFetchUrl, {
     headers,
-    timeout: 10000
+    timeout: 15000 // 15s to allow proxy traversal
   });
 
   const responseData = response.data;
@@ -72,13 +86,6 @@ async function fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol,
   const playlistStr = String(responseData);
   if (!playlistStr.startsWith('#EXTM3U')) {
     throw new Error(`Invalid HLS playlist content format returned: ${playlistStr.substring(0, 100)}`);
-  }
-
-  // Determine streaming proxy base URL
-  const customProxy = process.env.STREAM_PROXY_URL || '';
-  let streamBaseUrl = `${protocol}://${host}/api/video/stream`;
-  if (customProxy) {
-    streamBaseUrl = customProxy.replace(/\/$/, '');
   }
 
   console.log(`[HLS Utility] Rewriting HLS segment links to route through proxy: ${streamBaseUrl}`);
