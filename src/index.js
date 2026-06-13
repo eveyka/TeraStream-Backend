@@ -29,7 +29,7 @@ app.use(morgan('dev'));
 app.use(cors({
   origin: '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Range', 'Authorization', 'X-Terabox-Cookie']
+  allowedHeaders: ['Content-Type', 'Range', 'range', 'Authorization', 'X-Terabox-Cookie']
 }));
 
 // HELMET SECURITY

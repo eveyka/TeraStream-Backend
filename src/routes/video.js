@@ -142,6 +142,11 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 // 2. GET /api/video/stream
 // Streaming proxy with Range request support to allow seek/buffer
 router.get('/stream', async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Authorization, X-Terabox-Cookie');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+
   let dlink = req.query.url;
   let ndus = req.query.ndus || DEFAULT_NDUS;
 
@@ -208,16 +213,21 @@ router.get('/stream', async (req, res) => {
           return startProxy(nextUrl, redirectCount + 1);
         }
 
+        const fileName = req.query.file_name || 'video.mp4';
+        const isDownload = req.query.download === 'true';
+
         // Set response headers and status code
         const outgoingHeaders = {
-          'content-type': proxyRes.headers['content-type'],
+          'content-type': isDownload ? 'application/octet-stream' : (proxyRes.headers['content-type'] || 'video/mp4'),
           'content-length': proxyRes.headers['content-length'],
           'content-range': proxyRes.headers['content-range'],
           'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
-          'content-disposition': proxyRes.headers['content-disposition'],
+          'content-disposition': isDownload 
+            ? `attachment; filename="${encodeURIComponent(fileName)}"` 
+            : (proxyRes.headers['content-disposition'] || 'inline'),
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, OPTIONS',
-          'Access-Control-Allow-Headers': 'Range, Content-Type',
+          'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Terabox-Cookie',
           'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
         };
 
