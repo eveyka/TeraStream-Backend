@@ -1,11 +1,10 @@
 /**
- * TeraStream - Cloudflare Worker Video Stream Proxy (TURBO MODE v2)
+ * TeraStream - Cloudflare Worker Video Stream Proxy + Share Resolver (TURBO MODE v3)
  *
- * Optimizations over v1:
- * - NO separate probe request: first chunk fetch gives size + data simultaneously
- * - INSTANT streaming: client receives data from chunk 0 immediately while
- *   chunks 1-15 are still being fetched in parallel in the background
- * - Smart seek: same pipeline applied to Range (seek) requests
+ * New in v3:
+ * - ?mode=resolve&surl=SHORT_TOKEN&ndus=COOKIE  →  resolves a TeraBox share URL
+ *   to get dlink + metadata from Cloudflare edge IPs (bypasses Vercel IP blocks).
+ * - Streaming proxy is unchanged (TURBO MODE v2).
  *
  * Setup:
  * 1. Create a Cloudflare Worker and paste this code.
@@ -158,6 +157,158 @@ async function turboPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, totalS
   return readable;
 }
 
+// ─── Share Resolver Helper ────────────────────────────────────────────────────
+
+/**
+ * Resolves a TeraBox share link shorturl to get dlink + metadata.
+ * Called from Cloudflare edge, bypassing server-IP blocks on Vercel.
+ */
+async function resolveShareLink(shorturl, ndus) {
+  const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
+  const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+  // Step 1: Fetch the share page HTML from 1024tera.com (works from CF edge)
+  const sharePage = `https://www.1024tera.com/sharing/link?surl=${shorturl}`;
+  const htmlRes = await fetch(sharePage, {
+    headers: {
+      "User-Agent": UA,
+      "Cookie": cookieStr,
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+    redirect: "follow"
+  });
+
+  const html = await htmlRes.text();
+
+  // Extract jsToken
+  let jsToken = "";
+  const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
+  const fn2 = html.match(/fn\("([^"]+)"\)/);
+  if (fn1) jsToken = fn1[1];
+  else if (fn2) jsToken = fn2[1];
+
+  // Extract sign/timestamp/uk from og:image meta
+  let sign = "", timestamp = "", uk = "";
+  const ogMatch = html.match(/property="og:image" content="([^"]+)"/);
+  if (ogMatch) {
+    try {
+      const u = new URL(ogMatch[1].replace(/&amp;/g, "&"));
+      sign = u.searchParams.get("sign") || "";
+      timestamp = u.searchParams.get("time") || "";
+      uk = u.searchParams.get("vuk") || "";
+    } catch (_) {}
+  }
+
+  // Step 2: Get share list — works on CF edge (errno: 0), no jsToken needed for basic data
+  let listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  if (jsToken) listUrl += `&web=1&channel=0&jsToken=${encodeURIComponent(jsToken)}`;
+
+  const listRes = await fetch(listUrl, {
+    headers: {
+      "User-Agent": UA,
+      "Cookie": cookieStr,
+      "Referer": sharePage,
+      "Accept": "application/json"
+    }
+  });
+  const listData = await listRes.json();
+
+  const errno = listData.errno ?? listData.code ?? -1;
+  if (errno !== 0) {
+    return { error: true, errno, errmsg: listData.errmsg || "share list failed", data: listData };
+  }
+
+  const fileList = listData.list || [];
+  if (fileList.length === 0) {
+    return { error: true, errno: -1, errmsg: "No files found in share" };
+  }
+
+  const shareid = String(listData.shareid || listData.share_id || "");
+  const ukVal   = String(listData.uk || uk || "");
+  const tsVal   = String(listData.server_time || timestamp || "");
+
+  // Find first video file
+  const videoExts = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
+  let file = fileList.find(f => videoExts.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
+  if (!file) file = fileList[0];
+
+  const fid = String(file.fs_id || file.fid || "");
+
+  // If dlink already present, return it directly (premium accounts may return it)
+  if (file.dlink) {
+    return {
+      error: false,
+      title: file.server_filename,
+      size: file.size,
+      thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+      dlink: file.dlink,
+      fs_id: fid,
+      shareid, uk: ukVal, sign, timestamp: tsVal
+    };
+  }
+
+  // Step 3: Get dlink via /share/download (works from CF edge with valid sign)
+  if (sign && shareid && ukVal && fid) {
+    const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+
+    const dlRes = await fetch(dlUrl, {
+      headers: {
+        "User-Agent": UA,
+        "Cookie": cookieStr,
+        "Referer": sharePage,
+        "Accept": "application/json"
+      },
+      redirect: "manual"
+    });
+
+    if (dlRes.status >= 300 && dlRes.status < 400) {
+      // Got a redirect — that IS the dlink!
+      const dlink = dlRes.headers.get("location") || "";
+      return {
+        error: false,
+        title: file.server_filename,
+        size: file.size,
+        thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+        dlink,
+        fs_id: fid,
+        shareid, uk: ukVal, sign, timestamp: tsVal
+      };
+    }
+
+    const dlData = await dlRes.json().catch(() => ({}));
+    const dlErrno = dlData.errno ?? dlData.code ?? -1;
+
+    if (dlErrno === 0 && dlData.dlink) {
+      return {
+        error: false,
+        title: file.server_filename,
+        size: file.size,
+        thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+        dlink: dlData.dlink,
+        fs_id: fid,
+        shareid, uk: ukVal, sign, timestamp: tsVal
+      };
+    }
+
+    // Download failed — return metadata without dlink for fallback handling
+    return {
+      error: true,
+      errno: dlErrno,
+      errmsg: dlData.errmsg || "share/download failed",
+      details: dlData,
+      // Still return file metadata for other uses
+      title: file.server_filename,
+      size: file.size,
+      thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+      fs_id: fid,
+      shareid, uk: ukVal, sign, timestamp: tsVal
+    };
+  }
+
+  return { error: true, errno: -2, errmsg: "Missing sign/shareid/uk/fid to get dlink" };
+}
+
 // ─── Main Handler ──────────────────────────────────────────────────────────────
 
 export default {
@@ -169,8 +320,37 @@ export default {
     }
 
     const reqUrl    = new URL(request.url);
-    const token     = reqUrl.searchParams.get("token");
+    const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
+
+    // ── MODE: resolve — resolve a share shorturl to dlink + metadata ──────────
+    if (mode === "resolve") {
+      const surl = reqUrl.searchParams.get("surl");
+      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+
+      if (!surl) {
+        return new Response(JSON.stringify({ error: true, errmsg: "Missing surl parameter" }), {
+          status: 400,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+
+      try {
+        const result = await resolveShareLink(surl, ndus);
+        const status = result.error ? 200 : 200; // always 200, error is in body
+        return new Response(JSON.stringify(result), {
+          status,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({ error: true, errmsg: err.message }), {
+          status: 500,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+    }
+
+    const token = reqUrl.searchParams.get("token");
 
     if (!token) {
       return new Response("Missing token", { status: 400, headers: corsHeaders() });
