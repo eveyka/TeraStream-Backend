@@ -19,21 +19,24 @@ router.get('/', checkAuth(true), async (req, res) => {
       return res.json({ status: 'success', data: [] });
     }
 
-    const historyItems = [];
-    
-    // Resolve video details for each history record
-    for (const doc of historySnapshot.docs) {
+    // Resolve video details for each history record concurrently
+    const promises = historySnapshot.docs.map(async (doc) => {
       const histData = doc.data();
+      if (!histData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(histData.videoId).get();
       if (videoDoc.exists) {
-        historyItems.push({
+        return {
           progress: histData.progress || 0,
           duration: histData.duration || 0,
           watchedAt: histData.watchedAt,
           ...videoDoc.data()
-        });
+        };
       }
-    }
+      return null;
+    });
+
+    const resolvedHistory = await Promise.all(promises);
+    const historyItems = resolvedHistory.filter(item => item !== null);
 
     // Sort by watched date descending
     historyItems.sort((a, b) => {

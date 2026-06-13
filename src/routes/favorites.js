@@ -106,19 +106,22 @@ router.get('/', checkAuth(true), async (req, res) => {
       return res.json({ status: 'success', data: [] });
     }
 
-    const favorites = [];
-    
-    // Resolve details for each favorite video
-    for (const doc of favsSnapshot.docs) {
+    // Resolve details for each favorite video concurrently
+    const promises = favsSnapshot.docs.map(async (doc) => {
       const favData = doc.data();
+      if (!favData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(favData.videoId).get();
       if (videoDoc.exists) {
-        favorites.push({
+        return {
           savedAt: favData.savedAt,
           ...videoDoc.data()
-        });
+        };
       }
-    }
+      return null;
+    });
+
+    const resolvedFavorites = await Promise.all(promises);
+    const favorites = resolvedFavorites.filter(item => item !== null);
 
     // Sort by save date descending
     favorites.sort((a, b) => {

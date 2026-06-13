@@ -376,13 +376,13 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
       return res.json({ status: 'success', data: [] });
     }
 
-    const downloadItems = [];
-    
-    for (const doc of snapshot.docs) {
+    // Resolve video details for each download record concurrently
+    const promises = snapshot.docs.map(async (doc) => {
       const dlData = doc.data();
+      if (!dlData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(dlData.videoId).get();
       if (videoDoc.exists) {
-        downloadItems.push({
+        return {
           id: dlData.id,
           videoId: dlData.videoId,
           status: dlData.status || 'completed',
@@ -391,9 +391,13 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
           title: videoDoc.data().title,
           size: videoDoc.data().size,
           thumbnail: videoDoc.data().thumbnail,
-        });
+        };
       }
-    }
+      return null;
+    });
+
+    const resolvedDownloads = await Promise.all(promises);
+    const downloadItems = resolvedDownloads.filter(item => item !== null);
 
     // Sort by downloaded date descending
     downloadItems.sort((a, b) => {
