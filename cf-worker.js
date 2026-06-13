@@ -119,6 +119,31 @@ export default {
         });
       }
 
+      // 4b. Detect if it's an HLS segment (.ts file)
+      const fileName = url.searchParams.get("file_name") || "";
+      const isHLSSegment = fileName.endsWith(".ts") || dlink.includes(".ts") || dlink.includes("file_name=segment.ts");
+
+      const cache = caches.default;
+      const cleanCacheKeyUrl = getCleanCacheKey(dlink);
+      const cacheKey = new Request(cleanCacheKeyUrl);
+
+      if (isHLSSegment) {
+        const cachedResponse = await cache.match(cacheKey);
+        if (cachedResponse) {
+          // Return the cached response with CORS headers
+          const corsHeaders = new Headers(cachedResponse.headers);
+          corsHeaders.set('Access-Control-Allow-Origin', '*');
+          corsHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+          corsHeaders.set('Access-Control-Allow-Headers', '*');
+          corsHeaders.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+          return new Response(cachedResponse.body, {
+            status: cachedResponse.status,
+            statusText: cachedResponse.statusText,
+            headers: corsHeaders
+          });
+        }
+      }
+
       // 5. Construct request headers for TeraBox
       const headers = new Headers();
       headers.set('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
@@ -193,7 +218,20 @@ export default {
       
       const contentType = responseHeaders.get('content-type') || '';
       if (!contentType.startsWith('video/')) {
-        responseHeaders.set('content-type', 'video/mp4');
+        responseHeaders.set('content-type', isHLSSegment ? 'video/mp2t' : 'video/mp4');
+      }
+
+      // If HLS segment was successfully fetched (200 OK), store it in cache asynchronously
+      if (isHLSSegment && response.status === 200) {
+        const cacheResponseHeaders = new Headers(responseHeaders);
+        cacheResponseHeaders.set('Cache-Control', 'public, max-age=28800'); // Cache for 8 hours
+        
+        const responseToCache = new Response(response.clone().body, {
+          status: 200,
+          headers: cacheResponseHeaders
+        });
+        
+        ctx.waitUntil(cache.put(cacheKey, responseToCache));
       }
 
       return new Response(response.body, {
