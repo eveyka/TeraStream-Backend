@@ -126,19 +126,38 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     let userMsg = error.message;
     let statusCode = 500;
     
+    // True session/cookie expiry errors (cookie is genuinely invalid or expired)
     const isSessionExpired = 
       error.message.includes('Session expired') || 
-      error.message.includes('cookie') || 
-      error.message.includes('need verify') || 
-      error.message.includes('4000020') || 
-      error.message.includes('400141') || 
-      error.message.includes('upstream_empty') ||
+      error.message.includes('Re-authenticate') ||
+      error.message.includes('errno -9') ||
+      error.message.includes('errno -6') ||
+      error.message.includes('(code -9)') ||
+      error.message.includes('(code -6)');
+
+    // IP block / verification required by TeraBox (not a cookie issue)
+    const isIpBlocked =
+      error.message.includes('need verify') ||
+      error.message.includes('4000020') ||
+      error.message.includes('400141') ||
+      error.message.includes('400310') ||
+      error.message.includes('460020') ||
+      error.message.includes('upstream_empty');
+
+    // Download link not resolvable (may be temporary)
+    const isDlinkMissing =
       error.message.includes('dlink') ||
       error.message.includes('Direct download link');
 
     if (isSessionExpired) {
-      userMsg = 'TeraBox session expired. Please update your cookie in Settings or try again later.';
+      userMsg = 'TeraBox session expired. Please update your cookie in Settings.';
       statusCode = 403;
+    } else if (isIpBlocked) {
+      userMsg = 'TeraBox is blocking this server. Please try again in a moment or use a different share link.';
+      statusCode = 503;
+    } else if (isDlinkMissing) {
+      userMsg = 'Could not resolve download link for this video. Please try again or use a different link.';
+      statusCode = 503;
     } else if (error.message.includes('Invalid') || error.message.includes('broken')) {
       userMsg = 'Invalid TeraBox link. Please check the URL and try again.';
       statusCode = 400;
