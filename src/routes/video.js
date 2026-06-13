@@ -8,7 +8,7 @@ const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken } = require('.
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie } = require('./admin');
+const { selectActiveCookie, getSystemNdusCookie } = require('./admin');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -27,8 +27,8 @@ const httpAgent = new http.Agent({
   keepAliveMsecs: 5000
 });
 
-// Default system cookie — loaded from live Firestore config or env fallback
-const DEFAULT_NDUS = process.env.TERABOX_NDUS_COOKIE || '';
+// Default system cookie — no hardcoded fallback
+const DEFAULT_NDUS = '';
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -163,7 +163,8 @@ router.get('/stream', async (req, res) => {
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
 
   let dlink = req.query.url;
-  let ndus = req.query.ndus || DEFAULT_NDUS;
+  const systemNdus = await getSystemNdusCookie();
+  let ndus = req.query.ndus || systemNdus || '';
 
   if (req.query.token) {
     try {
@@ -493,7 +494,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
     if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && videoData.shortUrl) {
       console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
       try {
-        const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+        const systemNdus = await selectActiveCookie(req.user);
+        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         const freshParsed = await parseTeraBoxLink(videoData.shortUrl, activeNdus);
         
         const host = req.get('host');
@@ -524,7 +526,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
     // Dynamically rebuild streamUrl and hlsMasterUrl to ensure it utilizes the updated secure tokenized Worker proxy format
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+    const systemNdus = await selectActiveCookie(req.user);
+    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
     videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
     videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
@@ -568,7 +571,8 @@ router.get('/search', checkAuth(false), async (req, res) => {
     // Dynamically rebuild streamUrl in search lists to reflect the active Worker configuration
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
+    const systemNdus = await selectActiveCookie(req.user);
+    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
     list = list.map(v => ({
       ...v,
       streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
@@ -643,7 +647,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
         const videoData = videoDoc.data();
         
         const systemNdus = await selectActiveCookie(req.user);
-        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         
         const host = req.get('host');
         const protocol = getProtocol(req);

@@ -8,7 +8,7 @@ const { checkAuth, restrictTo } = require('../middleware/auth');
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
 // Allows admin to update the system TeraBox session cookie live without redeploy.
 // Loaded from Firestore on first use (if available), falls back to .env value.
-let runtimeNdusCookie = process.env.TERABOX_NDUS_COOKIE || '';
+let runtimeNdusCookie = '';
 let runtimePremiumCookies = [];
 let runtimeNormalCookies = [];
 let runtimeNdusLoaded = false;
@@ -73,7 +73,7 @@ async function selectActiveCookie(user) {
 
   // Final fallback to system main cookie
   console.log(`[Cookies] Fallback to default system cookie`);
-  return cookies.fallback || process.env.TERABOX_NDUS_COOKIE || '';
+  return cookies.fallback || '';
 }
 
 // Export getters and helpers so video.js can import and use them
@@ -435,13 +435,13 @@ router.put('/system/cookie', async (req, res) => {
 router.get('/system/cookie', async (req, res) => {
   try {
     const cookies = await getSystemCookies();
-    const currentCookie = cookies.fallback || process.env.TERABOX_NDUS_COOKIE || '';
+    const currentCookie = cookies.fallback || '';
     res.json({
       status: 'success',
       data: {
         hasSystemCookie: !!currentCookie,
         cookiePreview: currentCookie ? `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}` : 'NOT SET',
-        source: runtimeNdusLoaded && runtimeNdusCookie !== process.env.TERABOX_NDUS_COOKIE ? 'Firestore (live)' : 'Environment (.env)',
+        source: runtimeNdusLoaded && runtimeNdusCookie ? 'Firestore (live)' : 'NOT SET',
         premiumCookies: cookies.premium,
         normalCookies: cookies.normal
       }

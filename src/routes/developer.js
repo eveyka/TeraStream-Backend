@@ -5,6 +5,7 @@ const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { checkApiKey } = require('../middleware/apiKey');
 const { parseTeraBoxLink, buildProxyStreamUrl } = require('../utils/terabox');
+const { getSystemNdusCookie } = require('./admin');
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -98,7 +99,8 @@ router.get('/parse', checkApiKey, async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Url query parameter is required.' });
   }
 
-  const activeNdus = process.env.TERABOX_NDUS_COOKIE || '';
+  const systemNdus = await getSystemNdusCookie();
+  const activeNdus = systemNdus || '';
 
   try {
     const parsedData = await parseTeraBoxLink(url, activeNdus);
