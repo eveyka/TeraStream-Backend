@@ -170,9 +170,12 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       }
     }
 
-    // Extract jsToken and logid from page html
+    // Extract jsToken, logid, and streaming parameters from page html
     let jsToken = "";
     let logid = "";
+    let sign = "";
+    let timestamp = "";
+    let uk = "";
 
     if (lastHtml) {
       jsToken = findBetween(lastHtml, "fn%28%22", "%22%29") || findBetween(lastHtml, 'fn("', '")') || "";
@@ -187,7 +190,33 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         if (logidMatch) logid = logidMatch[1];
       }
 
-      console.log(`[Parser] Extracted jsToken: ${jsToken ? 'YES' : 'NO'}, dp-logid: ${logid || 'NONE'}`);
+      // Extract sign, timestamp (time), and uk (vuk) from og:image meta tag
+      const ogImageMatch = lastHtml.match(/<meta property="og:image" content="(.*?)"/) || lastHtml.match(/property="og:image" content="(.*?)"/);
+      if (ogImageMatch) {
+        try {
+          const ogImageUrl = ogImageMatch[1].replace(/&amp;/g, '&');
+          const urlObj = new URL(ogImageUrl);
+          sign = urlObj.searchParams.get("sign") || "";
+          timestamp = urlObj.searchParams.get("time") || "";
+          uk = urlObj.searchParams.get("vuk") || "";
+        } catch (_) {}
+      }
+
+      // Fallbacks if og:image parsing failed or parameters are empty
+      if (!sign) {
+        const signMatch = lastHtml.match(/"sign"\s*:\s*"(.*?)"/) || lastHtml.match(/sign\s*:\s*"(.*?)"/);
+        if (signMatch) sign = signMatch[1];
+      }
+      if (!timestamp) {
+        const timeMatch = lastHtml.match(/"timestamp"\s*:\s*(\d+)/) || lastHtml.match(/timestamp\s*:\s*(\d+)/) || lastHtml.match(/"server_time"\s*:\s*(\d+)/);
+        if (timeMatch) timestamp = timeMatch[1];
+      }
+      if (!uk) {
+        const ukMatch = lastHtml.match(/"uk"\s*:\s*"(.*?)"/) || lastHtml.match(/uk\s*:\s*"(.*?)"/);
+        if (ukMatch) uk = ukMatch[1];
+      }
+
+      console.log(`[Parser] Extracted jsToken: ${jsToken ? 'YES' : 'NO'}, dp-logid: ${logid || 'NONE'}, sign: ${sign ? 'YES' : 'NO'}, timestamp: ${timestamp || 'NONE'}, uk: ${uk || 'NONE'}`);
     }
 
     // Query TeraBox share API list matching the final redirect origin domain scope
@@ -256,6 +285,10 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       throw new Error("Direct download link (dlink) not found in TeraBox response.");
     }
 
+    const shareid = apiData.share_id || apiData.shareid || "";
+    if (!uk && apiData.uk) uk = String(apiData.uk);
+    if (!timestamp && apiData.server_time) timestamp = String(apiData.server_time);
+
     return {
       title: file.server_filename || "Unknown Video.mp4",
       size: sizeText,
@@ -264,7 +297,11 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       shortUrl: shorturl,
       fs_id: file.fs_id || file.fid || "",
       jsToken,
-      logid
+      logid,
+      shareid,
+      uk: uk || String(apiData.uk || ""),
+      sign,
+      timestamp: timestamp || String(apiData.server_time || "")
     };
   } catch (err) {
     console.warn(`[Parser] Standard scraping failed: ${err.message}. Trying Cloudflare Worker proxy fallback...`);
@@ -315,6 +352,10 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         throw new Error("Direct download link (dlink) not found in TeraBox response (via Proxy).");
       }
       
+      const shareid = upstream.shareid || upstream.share_id || "";
+      const ukVal = upstream.uk || "";
+      const timeVal = upstream.server_time || "";
+
       console.log(`[Parser] Successfully parsed using Cloudflare Worker proxy.`);
       return {
         title: file.server_filename || "Unknown Video.mp4",
@@ -324,7 +365,11 @@ async function parseTeraBoxLink(shareUrl, ndus) {
         shortUrl: shorturl,
         fs_id: file.fs_id || file.fid || "",
         jsToken: "",
-        logid: ""
+        logid: "",
+        shareid,
+        uk: String(ukVal),
+        sign: "", // Proxy does not return sign
+        timestamp: String(timeVal)
       };
     } catch (proxyErr) {
       console.error(`[Parser] Proxy fallback also failed:`, proxyErr.message);

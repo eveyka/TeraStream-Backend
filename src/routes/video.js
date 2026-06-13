@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
 const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken } = require('../utils/terabox');
+const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie } = require('./admin');
@@ -59,6 +60,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const host = req.get('host');
     const protocol = req.protocol;
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
+    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
     // Prepare Firestore Cache Object
     const videoCache = {
@@ -69,7 +71,12 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       size: parsedData.size,
       thumbnail: parsedData.thumbnail,
       streamUrl: proxyStreamUrl,
+      hlsMasterUrl: hlsMasterUrl,
       dlink: parsedData.dlink,
+      uk: parsedData.uk || "",
+      shareid: parsedData.shareid || "",
+      sign: parsedData.sign || "",
+      timestamp: parsedData.timestamp || "",
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -87,6 +94,11 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       await videoRef.update({
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
+        hlsMasterUrl: hlsMasterUrl,
+        uk: parsedData.uk || "",
+        shareid: parsedData.shareid || "",
+        sign: parsedData.sign || "",
+        timestamp: parsedData.timestamp || "",
         parsedAt: new Date()
       });
     }
@@ -99,6 +111,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         size: parsedData.size,
         thumbnail: parsedData.thumbnail,
         streamUrl: proxyStreamUrl,
+        hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink
       }
     });
@@ -452,10 +465,16 @@ router.get('/details', checkAuth(false), async (req, res) => {
         const host = req.get('host');
         const protocol = req.protocol;
         const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeNdus, freshParsed.title);
+        const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
         const updatedFields = {
           dlink: freshParsed.dlink,
           streamUrl: proxyStreamUrl,
+          hlsMasterUrl: hlsMasterUrl,
+          uk: freshParsed.uk || "",
+          shareid: freshParsed.shareid || "",
+          sign: freshParsed.sign || "",
+          timestamp: freshParsed.timestamp || "",
           parsedAt: new Date()
         };
 
@@ -468,11 +487,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
       }
     }
 
-    // Dynamically rebuild streamUrl to ensure it utilizes the updated secure tokenized Worker proxy format
+    // Dynamically rebuild streamUrl and hlsMasterUrl to ensure it utilizes the updated secure tokenized Worker proxy format
     const host = req.get('host');
     const protocol = req.protocol;
     const activeNdus = req.headers['x-terabox-cookie'] || DEFAULT_NDUS;
     videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+    videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
     res.json({ status: 'success', data: videoData });
   } catch (error) {
@@ -523,6 +543,81 @@ router.get('/search', checkAuth(false), async (req, res) => {
     res.json({ status: 'success', data: list });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// HLS Master Playlist Route
+router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
+  const { id } = req.params;
+  try {
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).send('#EXTM3U\n#ERROR: Video not found');
+    }
+
+    const host = req.get('host');
+    const protocol = req.protocol;
+    const masterPlaylist = generateMasterPlaylist(protocol, host, id);
+
+    res.setHeader('Content-Type', 'application/x-mpegURL');
+    res.setHeader('Cache-Control', 'public, max-age=600'); // Cache master playlist for 10 min
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.send(masterPlaylist);
+  } catch (error) {
+    console.error('[HLS Master] Error:', error.message);
+    res.status(500).send(`#EXTM3U\n#ERROR: ${error.message}`);
+  }
+});
+
+// HLS Quality-Specific Sub-Playlist Route
+router.get('/hls/playlist', checkAuth(false), async (req, res) => {
+  const { id, quality } = req.query;
+  if (!id || !quality) {
+    return res.status(400).send('#EXTM3U\n#ERROR: Missing id or quality parameter');
+  }
+
+  try {
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).send('#EXTM3U\n#ERROR: Video details not found');
+    }
+
+    const videoData = videoDoc.data();
+    const systemNdus = await selectActiveCookie(req.user);
+    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+
+    const host = req.get('host');
+    const protocol = req.protocol;
+
+    const rewrittenPlaylist = await fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol, host);
+
+    res.setHeader('Content-Type', 'application/x-mpegURL');
+    res.setHeader('Cache-Control', 'public, max-age=300'); // Cache sub-playlists for 5 min
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.send(rewrittenPlaylist);
+  } catch (error) {
+    console.error(`[HLS Playlist] Error fetching quality ${quality}:`, error.message);
+    // If signature has expired or fetching failed, redirect the player to the progressive progressive fallback stream
+    console.warn(`[HLS Playlist] Redirecting to progressive progressive fallback for video ${id}`);
+    
+    try {
+      const docRef = db.collection('videos').doc(id);
+      const videoDoc = await docRef.get();
+      const videoData = videoDoc.data();
+      
+      const systemNdus = await selectActiveCookie(req.user);
+      const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+      
+      const host = req.get('host');
+      const protocol = req.protocol;
+      const fallbackUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+      
+      return res.redirect(302, fallbackUrl);
+    } catch (_) {
+      res.status(500).send(`#EXTM3U\n#ERROR: ${error.message}`);
+    }
   }
 });
 
