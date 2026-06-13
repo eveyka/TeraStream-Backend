@@ -36,6 +36,7 @@ app.use(cors({
 // Custom configuration to allow media playback and remote image thumbnails
 app.use(helmet({
   crossOriginResourcePolicy: false,
+  crossOriginOpenerPolicy: false,
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
