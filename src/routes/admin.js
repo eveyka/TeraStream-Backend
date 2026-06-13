@@ -6,37 +6,25 @@ const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
-// Allows admin to update the system TeraBox session cookie live without redeploy.
-// Loaded from Firestore on first use (if available), falls back to .env value.
-let runtimeNdusCookie = '';
-let runtimePremiumCookies = [];
-let runtimeNormalCookies = [];
-let runtimeNdusLoaded = false;
-
+// Dynamic system cookies config from Firestore database (no in-memory scaling sync issues)
 async function getSystemCookies() {
-  if (!runtimeNdusLoaded) {
-    try {
-      const configDoc = await db.collection('system').doc('config').get();
-      if (configDoc.exists) {
-        const data = configDoc.data();
-        if (data.ndusCookie) {
-          runtimeNdusCookie = data.ndusCookie;
-        }
-        if (Array.isArray(data.premiumCookies)) {
-          runtimePremiumCookies = data.premiumCookies;
-        }
-        if (Array.isArray(data.normalCookies)) {
-          runtimeNormalCookies = data.normalCookies;
-        }
-        console.log('[Admin] Loaded system cookies (ndus, premium, normal) from Firestore.');
-      }
-    } catch (_) {}
-    runtimeNdusLoaded = true;
+  try {
+    const configDoc = await db.collection('system').doc('config').get();
+    if (configDoc.exists) {
+      const data = configDoc.data();
+      return {
+        fallback: data.ndusCookie || '',
+        premium: Array.isArray(data.premiumCookies) ? data.premiumCookies : [],
+        normal: Array.isArray(data.normalCookies) ? data.normalCookies : []
+      };
+    }
+  } catch (err) {
+    console.error('[Admin] Error fetching system cookies from Firestore:', err.message);
   }
   return {
-    fallback: runtimeNdusCookie,
-    premium: runtimePremiumCookies,
-    normal: runtimeNormalCookies
+    fallback: '',
+    premium: [],
+    normal: []
   };
 }
 
@@ -390,27 +378,22 @@ router.put('/system/cookie', async (req, res) => {
       if (ndusCookie.trim().length > 0 && ndusCookie.trim().length < 10) {
         return res.status(400).json({ status: 'error', message: 'A valid fallback ndus cookie value is required.' });
       }
-      runtimeNdusCookie = ndusCookie.trim();
-      updateData.ndusCookie = runtimeNdusCookie;
+      updateData.ndusCookie = ndusCookie.trim();
     }
 
     if (premiumCookies !== undefined) {
       if (!Array.isArray(premiumCookies)) {
         return res.status(400).json({ status: 'error', message: 'premiumCookies must be an array of strings.' });
       }
-      runtimePremiumCookies = premiumCookies.map(c => String(c).trim()).filter(c => c.length > 5);
-      updateData.premiumCookies = runtimePremiumCookies;
+      updateData.premiumCookies = premiumCookies.map(c => String(c).trim()).filter(c => c.length > 5);
     }
 
     if (normalCookies !== undefined) {
       if (!Array.isArray(normalCookies)) {
         return res.status(400).json({ status: 'error', message: 'normalCookies must be an array of strings.' });
       }
-      runtimeNormalCookies = normalCookies.map(c => String(c).trim()).filter(c => c.length > 5);
-      updateData.normalCookies = runtimeNormalCookies;
+      updateData.normalCookies = normalCookies.map(c => String(c).trim()).filter(c => c.length > 5);
     }
-
-    runtimeNdusLoaded = true;
 
     // Persist to Firestore config document
     await db.collection('system').doc('config').set(updateData, { merge: true });
@@ -419,9 +402,9 @@ router.put('/system/cookie', async (req, res) => {
       status: 'success',
       message: 'System cookies configuration updated successfully.',
       data: {
-        ndusCookie: runtimeNdusCookie,
-        premiumCookies: runtimePremiumCookies,
-        normalCookies: runtimeNormalCookies
+        ndusCookie: updateData.ndusCookie !== undefined ? updateData.ndusCookie : '',
+        premiumCookies: updateData.premiumCookies || [],
+        normalCookies: updateData.normalCookies || []
       }
     });
   } catch (error) {
@@ -441,7 +424,7 @@ router.get('/system/cookie', async (req, res) => {
       data: {
         hasSystemCookie: !!currentCookie,
         cookiePreview: currentCookie ? `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}` : 'NOT SET',
-        source: runtimeNdusLoaded && runtimeNdusCookie ? 'Firestore (live)' : 'NOT SET',
+        source: currentCookie ? 'Firestore (live)' : 'NOT SET',
         premiumCookies: cookies.premium,
         normalCookies: cookies.normal
       }
