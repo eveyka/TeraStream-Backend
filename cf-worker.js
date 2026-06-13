@@ -323,6 +323,89 @@ export default {
     const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
+    // ── MODE: test_html — debug endpoint to see HTML fetched by Worker ────────
+    if (mode === "test_html") {
+      const surl = reqUrl.searchParams.get("surl");
+      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+      if (!surl) return new Response("Missing surl", { status: 400 });
+      const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
+      const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+      const sharePage = `https://www.1024tera.com/sharing/link?surl=${surl}`;
+      try {
+        const htmlRes = await fetch(sharePage, {
+          headers: {
+            "User-Agent": UA,
+            "Cookie": cookieStr,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          redirect: "follow"
+        });
+        const html = await htmlRes.text();
+        return new Response(html, {
+          headers: corsHeaders({ "Content-Type": "text/html; charset=utf-8" })
+        });
+      } catch (err) {
+        return new Response(`Error: ${err.message}`, { status: 500 });
+      }
+    }
+
+    // ── MODE: resolve_download — hybrid resolver (Vercel parses HTML, Worker resolves download) ──
+    if (mode === "resolve_download") {
+      const uk = reqUrl.searchParams.get("uk");
+      const shareid = reqUrl.searchParams.get("shareid");
+      const sign = reqUrl.searchParams.get("sign");
+      const timestamp = reqUrl.searchParams.get("timestamp");
+      const fid = reqUrl.searchParams.get("fid");
+      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+
+      if (!uk || !shareid || !sign || !timestamp || !fid) {
+        return new Response(JSON.stringify({ error: true, errmsg: "Missing parameters: uk/shareid/sign/timestamp/fid are required" }), {
+          status: 400,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+
+      const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
+      const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+      const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${uk}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${timestamp}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+
+      try {
+        const dlRes = await fetch(dlUrl, {
+          headers: {
+            "User-Agent": UA,
+            "Cookie": cookieStr,
+            "Referer": "https://www.1024tera.com/",
+            "Accept": "application/json"
+          },
+          redirect: "manual"
+        });
+
+        if (dlRes.status >= 300 && dlRes.status < 400) {
+          const dlink = dlRes.headers.get("location") || "";
+          return new Response(JSON.stringify({ error: false, dlink }), {
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
+        }
+
+        const dlData = await dlRes.json().catch(() => ({}));
+        if (dlData.errno === 0 && dlData.dlink) {
+          return new Response(JSON.stringify({ error: false, dlink: dlData.dlink }), {
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
+        }
+
+        return new Response(JSON.stringify({ error: true, errno: dlData.errno, errmsg: dlData.errmsg || "download failed", data: dlData }), {
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({ error: true, errmsg: err.message }), {
+          status: 500,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+    }
+
     // ── MODE: resolve — resolve a share shorturl to dlink + metadata ──────────
     if (mode === "resolve") {
       const surl = reqUrl.searchParams.get("surl");
