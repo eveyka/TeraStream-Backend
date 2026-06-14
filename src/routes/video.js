@@ -44,14 +44,17 @@ function getProtocol(req) {
 }
 
 const parseCache = new Map();
+// In-memory thumbnail URL cache: videoId -> { url, expiry }
+const thumbCache = new Map();
 
 // Periodic cleanup of expired cache entries (every 10 minutes)
 setInterval(() => {
   const now = Date.now();
   for (const [key, val] of parseCache.entries()) {
-    if (now > val.expiry) {
-      parseCache.delete(key);
-    }
+    if (now > val.expiry) parseCache.delete(key);
+  }
+  for (const [key, val] of thumbCache.entries()) {
+    if (now > val.expiry) thumbCache.delete(key);
   }
 }, 10 * 60 * 1000);
 
@@ -246,29 +249,63 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 });
 
 // 1b. GET /api/video/thumbnail/:id
-// Re-resolves and redirects to the fresh, sign-authorized TeraBox thumbnail URL
+// Returns a fast redirect to a cached TeraBox thumbnail URL.
+// Uses 2-tier cache: in-memory (fast) -> Firestore (persistent) -> re-parse (slow, only when stale)
+const THUMB_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+
 router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
   const { id } = req.params;
   try {
+    const now = Date.now();
+
+    // --- Tier 1: In-memory cache ---
+    const memCached = thumbCache.get(id);
+    if (memCached && now < memCached.expiry) {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('X-Thumb-Cache', 'memory');
+      return res.redirect(302, memCached.url);
+    }
+
+    // --- Tier 2: Firestore cached thumbnail URL ---
     const docRef = db.collection('videos').doc(id);
     const doc = await docRef.get();
     if (!doc.exists) {
       return res.status(404).send('Video not found');
     }
-
     const videoData = doc.data();
 
+    if (videoData.thumbnailUrl && videoData.thumbnailCachedAt) {
+      const cachedAt = videoData.thumbnailCachedAt._seconds
+        ? videoData.thumbnailCachedAt._seconds * 1000
+        : new Date(videoData.thumbnailCachedAt).getTime();
+      if (now - cachedAt < THUMB_CACHE_TTL_MS) {
+        // Store in memory cache for next hits
+        thumbCache.set(id, { url: videoData.thumbnailUrl, expiry: now + THUMB_CACHE_TTL_MS });
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.setHeader('X-Thumb-Cache', 'firestore');
+        return res.redirect(302, videoData.thumbnailUrl);
+      }
+    }
+
+    // --- Tier 3: Full re-parse (slow) — only runs when both caches are stale ---
     if (videoData.rawUrl || videoData.shortUrl) {
-      console.log(`[Thumbnail API] Video ${id} thumbnail requested. Resolving fresh on-the-fly...`);
       try {
         const customCookie = req.headers['x-terabox-cookie'] || null;
-        const { parsedData: freshParsed } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
-
+        const { parsedData: freshParsed } = await parseWithCookieRotation(
+          videoData.rawUrl || videoData.shortUrl, customCookie
+        );
         if (freshParsed && freshParsed.thumbnail) {
-          return res.redirect(302, freshParsed.thumbnail);
+          const freshUrl = freshParsed.thumbnail;
+          // Persist to Firestore so next cold hit is fast
+          docRef.update({ thumbnailUrl: freshUrl, thumbnailCachedAt: new Date() }).catch(() => {});
+          // Store in memory cache
+          thumbCache.set(id, { url: freshUrl, expiry: now + THUMB_CACHE_TTL_MS });
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader('X-Thumb-Cache', 'fresh');
+          return res.redirect(302, freshUrl);
         }
       } catch (err) {
-        console.warn(`[Thumbnail API] Failed to resolve fresh thumbnail on-the-fly:`, err.message);
+        console.warn(`[Thumbnail API] Re-parse failed for ${id}:`, err.message);
       }
     }
 
@@ -695,11 +732,24 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const protocol = getProtocol(req);
     const systemNdus = await selectActiveCookie(req.user);
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
-    list = list.map(v => ({
-      ...v,
-      thumbnail: buildThumbnailUrl(protocol, host, v.id),
-      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
-    }));
+    const nowMs = Date.now();
+    list = list.map(v => {
+      // Use direct cached TeraBox thumbnail URL when fresh (< 2h) to skip the proxy hop
+      let thumbUrl = buildThumbnailUrl(protocol, host, v.id);
+      if (v.thumbnailUrl && v.thumbnailCachedAt) {
+        const cachedAt = v.thumbnailCachedAt._seconds
+          ? v.thumbnailCachedAt._seconds * 1000
+          : new Date(v.thumbnailCachedAt).getTime();
+        if (nowMs - cachedAt < THUMB_CACHE_TTL_MS) {
+          thumbUrl = v.thumbnailUrl;
+        }
+      }
+      return {
+        ...v,
+        thumbnail: thumbUrl,
+        streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
+      };
+    });
 
     res.json({ status: 'success', data: list });
   } catch (error) {
