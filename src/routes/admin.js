@@ -9,14 +9,14 @@ const { checkAuth, restrictTo } = require('../middleware/auth');
 // Fetch all active cookies (status == 'active')
 async function getActiveCookies() {
   try {
-    const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
+    const snapshot = await db.collection('cookies').get();
     const list = [];
     snapshot.forEach(doc => {
       list.push(doc.data());
     });
     return list;
   } catch (err) {
-    console.error('[Admin] Error fetching active cookies from Firestore:', err.message);
+    console.error('[Admin] Error fetching cookies from Firestore:', err.message);
     return [];
   }
 }
