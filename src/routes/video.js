@@ -115,6 +115,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
+    const permanentThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
+
     // Prepare Firestore Cache Object (only store non-expiring metadata and Raw URL)
     const videoCache = {
       id: videoId,
@@ -123,7 +125,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       fs_id: parsedData.fs_id || "",
       title: parsedData.title,
       size: parsedData.size,
-      thumbnail: parsedData.thumbnail,
+      thumbnail: permanentThumbnailUrl,
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -140,7 +142,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       // update non-expiring metadata
       await videoRef.update({
         rawUrl: url,
-        thumbnail: parsedData.thumbnail || "",
+        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date()
       });
     }
@@ -225,41 +227,24 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
       return res.status(404).send('Video not found');
     }
 
-    let videoData = doc.data();
-    const parsedAtTime = videoData.parsedAt?._seconds 
-      ? videoData.parsedAt._seconds * 1000 
-      : new Date(videoData.parsedAt).getTime();
+    const videoData = doc.data();
 
-    // Check if the link has expired (4 hours limit)
-    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && (videoData.rawUrl || videoData.shortUrl)) {
-      console.log(`[Thumbnail API] Video ${id} cache is older than 4 hours. Re-resolving...`);
+    if (videoData.rawUrl || videoData.shortUrl) {
+      console.log(`[Thumbnail API] Video ${id} thumbnail requested. Resolving fresh on-the-fly...`);
       try {
         const customCookie = req.headers['x-terabox-cookie'] || null;
-        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+        const { parsedData: freshParsed } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
 
-        const host = req.get('host');
-        const protocol = getProtocol(req);
-        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
-        const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
-
-        const updatedFields = {
-          thumbnail: freshParsed.thumbnail || "",
-          parsedAt: new Date()
-        };
-
-        await docRef.update(updatedFields);
-        videoData = { ...videoData, ...updatedFields };
-        console.log(`[Thumbnail API] Video ${id} thumbnail re-resolved successfully.`);
+        if (freshParsed && freshParsed.thumbnail) {
+          return res.redirect(302, freshParsed.thumbnail);
+        }
       } catch (err) {
-        console.warn(`[Thumbnail API] Failed to re-resolve video ${id}:`, err.message);
+        console.warn(`[Thumbnail API] Failed to resolve fresh thumbnail on-the-fly:`, err.message);
       }
     }
 
-    if (videoData.thumbnail) {
-      return res.redirect(302, videoData.thumbnail);
-    } else {
-      return res.redirect(302, 'https://picsum.photos/300/180');
-    }
+    // Default fallback
+    return res.redirect(302, 'https://picsum.photos/300/180');
   } catch (error) {
     console.error('[Thumbnail API] Error:', error.message);
     res.status(500).send('Internal Server Error');
