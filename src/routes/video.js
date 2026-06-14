@@ -631,7 +631,7 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 // 5. GET /api/video/details
 // Fetch cached video info from the system (re-resolves link if older than 4 hours)
 router.get('/details', checkAuth(false), async (req, res) => {
-  const { id } = req.query;
+  const { id, preview } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
@@ -642,13 +642,30 @@ router.get('/details', checkAuth(false), async (req, res) => {
     }
 
     const videoData = doc.data();
+    const host = req.get('host');
+    const protocol = getProtocol(req);
+
+    if (preview === 'true') {
+      console.log(`[Details API] Fetching preview details only (bypass parsing) for video ${id}`);
+      const runtimeVideoData = {
+        ...videoData,
+        thumbnail: buildThumbnailUrl(protocol, host, id),
+        streamUrl: "",
+        hlsMasterUrl: "",
+        dlink: "",
+        activeCookie: "",
+        uk: "",
+        shareid: "",
+        sign: "",
+        timestamp: ""
+      };
+      return res.json({ status: 'success', data: runtimeVideoData });
+    }
 
     // Always resolve a fresh link dynamically on-the-fly from the Raw URL
     const customCookie = req.headers['x-terabox-cookie'] || null;
     const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
     
-    const host = req.get('host');
-    const protocol = getProtocol(req);
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
