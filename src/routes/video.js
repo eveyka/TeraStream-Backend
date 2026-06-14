@@ -162,45 +162,16 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
     const permanentThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
 
-    // Prepare Firestore Cache Object (only store non-expiring metadata and Raw URL)
-    const videoCache = {
-      id: videoId,
-      shortUrl: parsedData.shortUrl,
-      rawUrl: url,
-      fs_id: parsedData.fs_id || "",
-      title: parsedData.title,
-      size: parsedData.size,
-      thumbnail: permanentThumbnailUrl,
-      parsedAt: new Date(),
-      viewsCount: 0,
-      downloadsCount: 0,
-      likesCount: 0,
-      isFeatured: false
-    };
-
-    // Cache to Firestore, only insert if not exists to avoid wiping counts
-    const videoRef = db.collection('videos').doc(videoId);
-    const doc = await videoRef.get();
-    if (!doc.exists) {
-      await videoRef.set(videoCache);
-    } else {
-      // update non-expiring metadata
-      await videoRef.update({
-        rawUrl: url,
-        thumbnail: permanentThumbnailUrl,
-        parsedAt: new Date()
-      });
-    }
-
     res.json({
       status: 'success',
       data: {
         id: videoId,
         shortUrl: parsedData.shortUrl,
         rawUrl: url,
+        fs_id: parsedData.fs_id || "",
         title: parsedData.title,
         size: parsedData.size,
-        thumbnail: buildThumbnailUrl(protocol, host, videoId),
+        thumbnail: permanentThumbnailUrl,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink
@@ -431,7 +402,7 @@ router.get('/stream', async (req, res) => {
 // 3. POST /api/video/play
 // Track video play count & history
 router.post('/play', checkAuth(false), async (req, res) => {
-  const { videoId } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
@@ -439,12 +410,39 @@ router.post('/play', checkAuth(false), async (req, res) => {
     const videoDoc = await videoRef.get();
     
     if (!videoDoc.exists) {
-      return res.status(404).json({ status: 'error', message: 'Video not found' });
-    }
+      // Create and save the video document in Firestore upon its very first play
+      if (!rawUrl || !title) {
+        return res.status(400).json({ 
+          status: 'error', 
+          message: 'Video metadata (title, rawUrl) is missing. Cannot register video on first play.' 
+        });
+      }
 
-    // Increment views count in video doc
-    const currentViews = videoDoc.data().viewsCount || 0;
-    await videoRef.update({ viewsCount: currentViews + 1 });
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+
+      const videoCache = {
+        id: videoId,
+        shortUrl: shortUrl || "",
+        rawUrl: rawUrl,
+        fs_id: fs_id || "",
+        title: title,
+        size: size || "",
+        thumbnail: permanentThumbnailUrl,
+        parsedAt: new Date(),
+        viewsCount: 1,
+        downloadsCount: 0,
+        likesCount: 0,
+        isFeatured: false
+      };
+      await videoRef.set(videoCache);
+      console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
+    } else {
+      // Increment views count in video doc
+      const currentViews = videoDoc.data().viewsCount || 0;
+      await videoRef.update({ viewsCount: currentViews + 1 });
+    }
 
     // If user is logged in (not guest), save/update history
     if (req.user && req.user.uid !== 'guest') {
