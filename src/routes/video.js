@@ -9,6 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
+const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2 } = require('../utils/r2');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -233,10 +234,25 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 });
 
 // 1b. GET /api/video/thumbnail/:id
-// Re-resolves and redirects to the fresh, sign-authorized TeraBox thumbnail URL
+// Serves thumbnails directly from Cloudflare R2 bucket (resolves on-the-fly and saves to R2 if missing)
 router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
   const { id } = req.params;
+  const r2Key = `thumbnails/${id}.jpg`;
+  
   try {
+    // 1. Check if the thumbnail is already saved in Cloudflare R2
+    const exists = await fileExistsInR2(r2Key);
+    if (exists) {
+      console.log(`[Thumbnail API] Serving cached R2 image for video ${id}`);
+      const r2Stream = await getFileStreamFromR2(r2Key);
+      if (r2Stream) {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable'); // Cache for 7 days
+        return r2Stream.pipe(res);
+      }
+    }
+
+    // 2. If it does not exist in R2, fetch the raw metadata to resolve from TeraBox
     const docRef = db.collection('videos').doc(id);
     const doc = await docRef.get();
     if (!doc.exists) {
@@ -246,12 +262,24 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
     const videoData = doc.data();
 
     if (videoData.rawUrl || videoData.shortUrl) {
-      console.log(`[Thumbnail API] Video ${id} thumbnail requested. Resolving fresh on-the-fly...`);
+      console.log(`[Thumbnail API] Video ${id} not found in R2. Resolving from TeraBox on-the-fly...`);
       try {
         const customCookie = req.headers['x-terabox-cookie'] || null;
         const { parsedData: freshParsed } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
 
         if (freshParsed && freshParsed.thumbnail) {
+          // Upload to R2 (takes ~150-200ms)
+          await uploadFromUrlToR2(freshParsed.thumbnail, r2Key);
+          
+          // Serve it directly from R2
+          const r2Stream = await getFileStreamFromR2(r2Key);
+          if (r2Stream) {
+            res.setHeader('Content-Type', 'image/jpeg');
+            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+            return r2Stream.pipe(res);
+          }
+          
+          // Redirect fallback if R2 streaming fails
           return res.redirect(302, freshParsed.thumbnail);
         }
       } catch (err) {
