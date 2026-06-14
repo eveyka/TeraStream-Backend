@@ -569,7 +569,6 @@ router.post('/download', checkAuth(false), async (req, res) => {
       }
     }
 
-    const videoData = videoDoc.data();
     const customCookie = req.headers['x-terabox-cookie'] || null;
     let freshDlink = "";
 
