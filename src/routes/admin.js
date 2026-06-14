@@ -23,9 +23,10 @@ async function getActiveCookies() {
 
 async function getSystemNdusCookie() {
   const cookies = await getActiveCookies();
-  if (cookies.length > 0) {
-    const idx = Math.floor(Math.random() * cookies.length);
-    return cookies[idx].value;
+  const active = cookies.filter(c => c.status === 'active');
+  if (active.length > 0) {
+    const idx = Math.floor(Math.random() * active.length);
+    return active[idx].value;
   }
   return '';
 }

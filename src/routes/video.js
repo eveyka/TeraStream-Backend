@@ -76,7 +76,16 @@ async function parseWithCookieRotation(url, reqCookie = null) {
     return result;
   }
 
-  const activeCookies = await getActiveCookies();
+  const allCookies = await getActiveCookies();
+  // Filter by status active and sort by updatedAt ascending to execute strict Round-Robin rotation
+  const activeCookies = allCookies
+    .filter(c => c.status === 'active')
+    .sort((a, b) => {
+      const timeA = a.updatedAt?._seconds ? a.updatedAt._seconds * 1000 : new Date(a.updatedAt || 0).getTime();
+      const timeB = b.updatedAt?._seconds ? b.updatedAt._seconds * 1000 : new Date(b.updatedAt || 0).getTime();
+      return timeA - timeB;
+    });
+
   if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
     const parsedData = await parseTeraBoxLink(url, '');
