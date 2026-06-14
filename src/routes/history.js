@@ -125,4 +125,27 @@ router.delete('/clear', checkAuth(true), async (req, res) => {
   }
 });
 
+// 4. DELETE /api/history/:videoId
+// Remove a single video from watch history
+router.delete('/:videoId', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+  const { videoId } = req.params;
+
+  if (uid === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest profiles have no history.' });
+  }
+
+  try {
+    const historyId = `${uid}_${videoId}`;
+    await db.collection('history').doc(historyId).delete();
+    res.json({
+      status: 'success',
+      message: 'Watch history item removed.'
+    });
+  } catch (error) {
+    console.error('[History API] Remove item error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to remove watch history item.' });
+  }
+});
+
 module.exports = router;
