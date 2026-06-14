@@ -43,23 +43,46 @@ function getProtocol(req) {
   return req.headers['x-forwarded-proto'] || req.protocol || 'https';
 }
 
+const parseCache = new Map();
+
+// Periodic cleanup of expired cache entries (every 10 minutes)
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, val] of parseCache.entries()) {
+    if (now > val.expiry) {
+      parseCache.delete(key);
+    }
+  }
+}, 10 * 60 * 1000);
+
 /**
  * Resolves a TeraBox link using a rotation pool of active cookies.
  * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
  */
 async function parseWithCookieRotation(url, reqCookie = null) {
+  const cacheKey = `${url}_${reqCookie || ''}`;
+  const cached = parseCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiry) {
+    console.log(`[Cache] Returning in-memory cached resolved data for key: ${cacheKey}`);
+    return cached.data;
+  }
+
   // If the request explicitly provides a custom cookie (e.g. user overrides via headers/body)
   if (reqCookie) {
     console.log(`[Cookies] Parsing with request-provided custom cookie`);
     const parsedData = await parseTeraBoxLink(url, reqCookie);
-    return { parsedData, activeCookie: reqCookie };
+    const result = { parsedData, activeCookie: reqCookie };
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 }); // 2 hours cache
+    return result;
   }
 
   const activeCookies = await getActiveCookies();
   if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
     const parsedData = await parseTeraBoxLink(url, '');
-    return { parsedData, activeCookie: '' };
+    const result = { parsedData, activeCookie: '' };
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
+    return result;
   }
 
   let lastError = null;
@@ -72,7 +95,9 @@ async function parseWithCookieRotation(url, reqCookie = null) {
       if (cookieObj.failCount > 0) {
         await db.collection('cookies').doc(cookieObj.id).update({ failCount: 0 });
       }
-      return { parsedData, activeCookie: cookieObj.value };
+      const result = { parsedData, activeCookie: cookieObj.value };
+      parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
+      return result;
     } catch (err) {
       console.error(`[Cookies] Cookie "${cookieObj.name}" failed: ${err.message}`);
       lastError = err;
