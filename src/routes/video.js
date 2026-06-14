@@ -115,7 +115,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
-    // Prepare Firestore Cache Object
+    // Prepare Firestore Cache Object (only store non-expiring metadata and Raw URL)
     const videoCache = {
       id: videoId,
       shortUrl: parsedData.shortUrl,
@@ -124,13 +124,6 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       title: parsedData.title,
       size: parsedData.size,
       thumbnail: parsedData.thumbnail,
-      streamUrl: proxyStreamUrl,
-      hlsMasterUrl: hlsMasterUrl,
-      dlink: parsedData.dlink,
-      uk: parsedData.uk || "",
-      shareid: parsedData.shareid || "",
-      sign: parsedData.sign || "",
-      timestamp: parsedData.timestamp || "",
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -138,23 +131,16 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       isFeatured: false
     };
 
-    // Cache to Firestore (or mock DB), only insert if not exists to avoid wiping counts
+    // Cache to Firestore, only insert if not exists to avoid wiping counts
     const videoRef = db.collection('videos').doc(videoId);
     const doc = await videoRef.get();
     if (!doc.exists) {
       await videoRef.set(videoCache);
     } else {
-      // update dlink and streamUrl in case they expired
+      // update non-expiring metadata
       await videoRef.update({
         rawUrl: url,
         thumbnail: parsedData.thumbnail || "",
-        dlink: parsedData.dlink,
-        streamUrl: proxyStreamUrl,
-        hlsMasterUrl: hlsMasterUrl,
-        uk: parsedData.uk || "",
-        shareid: parsedData.shareid || "",
-        sign: parsedData.sign || "",
-        timestamp: parsedData.timestamp || "",
         parsedAt: new Date()
       });
     }
@@ -258,19 +244,12 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
 
         const updatedFields = {
           thumbnail: freshParsed.thumbnail || "",
-          dlink: freshParsed.dlink,
-          streamUrl: proxyStreamUrl,
-          hlsMasterUrl: hlsMasterUrl,
-          uk: freshParsed.uk || "",
-          shareid: freshParsed.shareid || "",
-          sign: freshParsed.sign || "",
-          timestamp: freshParsed.timestamp || "",
           parsedAt: new Date()
         };
 
         await docRef.update(updatedFields);
         videoData = { ...videoData, ...updatedFields };
-        console.log(`[Thumbnail API] Video ${id} re-resolved successfully.`);
+        console.log(`[Thumbnail API] Video ${id} thumbnail re-resolved successfully.`);
       } catch (err) {
         console.warn(`[Thumbnail API] Failed to re-resolve video ${id}:`, err.message);
       }
@@ -509,10 +488,21 @@ router.post('/download', checkAuth(false), async (req, res) => {
       }
     }
 
+    const videoData = videoDoc.data();
+    const customCookie = req.headers['x-terabox-cookie'] || null;
+    let freshDlink = "";
+
+    try {
+      const { parsedData } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+      freshDlink = parsedData.dlink;
+    } catch (err) {
+      console.warn(`[Download API] Failed to resolve fresh dlink on-the-fly:`, err.message);
+    }
+
     res.json({
       status: 'success',
       message: 'Download registered.',
-      dlink: videoDoc.data().dlink // returns original dlink for client download
+      dlink: freshDlink
     });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -621,56 +611,36 @@ router.get('/details', checkAuth(false), async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Video details not found' });
     }
 
-    let videoData = doc.data();
-    const parsedAtTime = videoData.parsedAt?._seconds 
-      ? videoData.parsedAt._seconds * 1000 
-      : new Date(videoData.parsedAt).getTime();
+    const videoData = doc.data();
 
-    // Check if the link has expired (4 hours limit to be safe, as TeraBox links usually expire in 8 hours)
-    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && (videoData.rawUrl || videoData.shortUrl)) {
-      console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
-      try {
-        const customCookie = req.headers['x-terabox-cookie'] || null;
-        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
-        
-        const host = req.get('host');
-        const protocol = req.protocol;
-        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
-        const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
-
-        const updatedFields = {
-          thumbnail: freshParsed.thumbnail || "",
-          dlink: freshParsed.dlink,
-          streamUrl: proxyStreamUrl,
-          hlsMasterUrl: hlsMasterUrl,
-          uk: freshParsed.uk || "",
-          shareid: freshParsed.shareid || "",
-          sign: freshParsed.sign || "",
-          timestamp: freshParsed.timestamp || "",
-          parsedAt: new Date()
-        };
-
-        await docRef.update(updatedFields);
-        videoData = { ...videoData, ...updatedFields };
-        console.log(`[Details API] Video ${id} dlink re-resolved successfully.`);
-      } catch (err) {
-        console.warn(`[Details API] Failed to re-resolve video ${id} dlink:`, err.message);
-        // Fall back to stale cache data if re-resolution fails so the player still attempts playback
-      }
-    }
-
-    // Dynamically rebuild streamUrl and hlsMasterUrl to ensure it utilizes the updated secure tokenized Worker proxy format
+    // Always resolve a fresh link dynamically on-the-fly from the Raw URL
+    const customCookie = req.headers['x-terabox-cookie'] || null;
+    const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+    
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const systemNdus = await selectActiveCookie(req.user);
-    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
-    videoData.thumbnail = buildThumbnailUrl(protocol, host, id);
-    videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
-    videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
-    videoData.activeCookie = activeNdus;
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
+    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
-    res.json({ status: 'success', data: videoData });
+    // Note: We do NOT save/update the resolved play fields in the database!
+
+    // Return the dynamically populated video data
+    const runtimeVideoData = {
+      ...videoData,
+      thumbnail: buildThumbnailUrl(protocol, host, id),
+      streamUrl: proxyStreamUrl,
+      hlsMasterUrl: hlsMasterUrl,
+      dlink: freshParsed.dlink,
+      activeCookie: activeCookie,
+      uk: freshParsed.uk || "",
+      shareid: freshParsed.shareid || "",
+      sign: freshParsed.sign || "",
+      timestamp: freshParsed.timestamp || ""
+    };
+
+    res.json({ status: 'success', data: runtimeVideoData });
   } catch (error) {
+    console.error('[Details API] Play resolution error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
@@ -765,10 +735,13 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user);
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
+    // Dynamically resolve fresh streaming parameters on the fly
+    const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+
     const host = req.get('host');
     const protocol = getProtocol(req);
 
-    const rewrittenPlaylist = await fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol, host);
+    const rewrittenPlaylist = await fetchAndRewritePlaylist(freshParsed, quality, activeCookie, protocol, host);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
     res.setHeader('Cache-Control', 'public, max-age=300'); // Cache sub-playlists for 5 min
@@ -776,8 +749,8 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     res.send(rewrittenPlaylist);
   } catch (error) {
     console.error(`[HLS Playlist] Error fetching quality ${quality}:`, error.message);
-    // If signature has expired or fetching failed, redirect the player to the progressive progressive fallback stream
-    console.warn(`[HLS Playlist] Redirecting to progressive progressive fallback for video ${id}`);
+    // If signature has expired or fetching failed, redirect the player to the progressive fallback stream
+    console.warn(`[HLS Playlist] Redirecting to progressive fallback for video ${id}`);
     
     try {
       const docRef = db.collection('videos').doc(id);
@@ -788,9 +761,12 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
         const systemNdus = await selectActiveCookie(req.user);
         const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         
+        // Dynamically resolve fallback stream URL on-the-fly
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+
         const host = req.get('host');
         const protocol = getProtocol(req);
-        const fallbackUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
+        const fallbackUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
         
         return res.redirect(302, fallbackUrl);
       } else {

@@ -108,7 +108,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
     const protocol = req.protocol;
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
 
-    // Prepare Firestore Cache Object
+    // Prepare Firestore Cache Object (only store non-expiring metadata and Raw URL)
     const videoCache = {
       id: videoId,
       shortUrl: parsedData.shortUrl,
@@ -117,8 +117,6 @@ router.get('/parse', checkApiKey, async (req, res) => {
       title: parsedData.title,
       size: parsedData.size,
       thumbnail: parsedData.thumbnail,
-      streamUrl: proxyStreamUrl,
-      dlink: parsedData.dlink,
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -132,11 +130,10 @@ router.get('/parse', checkApiKey, async (req, res) => {
     if (!doc.exists) {
       await videoRef.set(videoCache);
     } else {
+      // update non-expiring metadata
       await videoRef.update({
         rawUrl: url,
         thumbnail: parsedData.thumbnail || "",
-        dlink: parsedData.dlink,
-        streamUrl: proxyStreamUrl,
         parsedAt: new Date()
       });
     }
