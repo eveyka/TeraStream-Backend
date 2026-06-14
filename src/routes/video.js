@@ -429,7 +429,6 @@ router.post('/play', checkAuth(false), async (req, res) => {
         fs_id: fs_id || "",
         title: title,
         size: size || "",
-        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
         viewsCount: 1,
         downloadsCount: 0,
@@ -495,10 +494,6 @@ router.post('/download', checkAuth(false), async (req, res) => {
         });
       }
 
-      const host = req.get('host');
-      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
-
       videoData = {
         id: videoId,
         shortUrl: shortUrl || "",
@@ -506,7 +501,6 @@ router.post('/download', checkAuth(false), async (req, res) => {
         fs_id: fs_id || "",
         title: title,
         size: size || "",
-        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
         viewsCount: 0,
         downloadsCount: 1,
