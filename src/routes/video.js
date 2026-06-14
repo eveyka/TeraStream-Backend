@@ -91,9 +91,11 @@ async function parseWithCookieRotation(url, reqCookie = null) {
       console.log(`[Cookies] Attempting with cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
       const parsedData = await parseTeraBoxLink(url, cookieObj.value);
 
-      // Reset failCount on success
+      // Reset failCount on success (run asynchronously in background)
       if (cookieObj.failCount > 0) {
-        await db.collection('cookies').doc(cookieObj.id).update({ failCount: 0 });
+        db.collection('cookies').doc(cookieObj.id).update({ failCount: 0 }).catch(e => {
+          console.error(`[Cookies] Failed to reset failCount for ${cookieObj.name}:`, e.message);
+        });
       }
       const result = { parsedData, activeCookie: cookieObj.value };
       parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
@@ -102,7 +104,7 @@ async function parseWithCookieRotation(url, reqCookie = null) {
       console.error(`[Cookies] Cookie "${cookieObj.name}" failed: ${err.message}`);
       lastError = err;
 
-      // Increment failCount in Firestore
+      // Increment failCount in Firestore (run asynchronously in background)
       const newFailCount = (cookieObj.failCount || 0) + 1;
       const updates = {
         failCount: newFailCount,
@@ -112,7 +114,9 @@ async function parseWithCookieRotation(url, reqCookie = null) {
         updates.status = 'expired';
         console.log(`[Cookies] Cookie "${cookieObj.name}" reached 5 failures. Moving to expired.`);
       }
-      await db.collection('cookies').doc(cookieObj.id).update(updates);
+      db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
+        console.error(`[Cookies] Failed to update failCount for ${cookieObj.name}:`, e.message);
+      });
     }
   }
 

@@ -1,6 +1,18 @@
 const axios = require('axios');
 const crypto = require('crypto');
 
+const metadataCache = new Map();
+
+// Periodic cleanup of expired metadataCache (every 10 minutes)
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, val] of metadataCache.entries()) {
+    if (now > val.expiry) {
+      metadataCache.delete(key);
+    }
+  }
+}, 10 * 60 * 1000);
+
 /**
  * Extracts the shorturl token from a TeraBox share link.
  * Example: https://www.terabox.app/s/1aB-C_D => "aB-C_D" (stripping leading '1')
@@ -131,6 +143,237 @@ async function fetchViaProxy(targetUrl, ndus) {
 }
 
 /**
+ * Fetches public share metadata locally from 1024tera.com.
+ * This does not resolve the final play/download link.
+ */
+async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
+  let sign = "", timestamp = "", uk = "", jsToken = "", logid = "";
+
+  try {
+    const htmlRes = await axios.get(sharePage, {
+      timeout: 3000,
+      maxRedirects: 5,
+      responseType: 'text',
+      headers: { 
+        "User-Agent": UA, 
+        "Cookie": cookieStr, 
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8" 
+      }
+    });
+    const html = htmlRes.data;
+
+    // Extract jsToken
+    const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
+    const fn2 = html.match(/fn\("([^"]+)"\)/);
+    if (fn1) jsToken = fn1[1];
+    else if (fn2) jsToken = fn2[1];
+
+    logid = findBetween(html, "dp-logid=", "&") || "";
+    if (!logid) { const m = html.match(/dp-logid=([^&"'\s]+)/); if (m) logid = m[1]; }
+
+    // Robust og:image match
+    const ogMatch = html.match(/<meta[^>]*property=['"]og:image['"][^>]*content=['"]([^'"]*)['"]/) ||
+                    html.match(/<meta[^>]*content=['"]([^'"]*)['"][^>]*property=['"]og:image['"]/) ||
+                    html.match(/<meta property="og:image" content="(.*?)"/);
+    if (ogMatch) {
+      try {
+        const u = new URL(ogMatch[1].replace(/&amp;/g, '&'));
+        sign = u.searchParams.get("sign") || "";
+        timestamp = u.searchParams.get("time") || "";
+        uk = u.searchParams.get("vuk") || "";
+      } catch (_) {}
+    }
+    console.log(`[Parser] HTML extracted: jsToken=${jsToken ? 'YES' : 'NO'}, sign=${sign ? 'YES' : 'NO'}, uk=${uk}`);
+  } catch (htmlErr) {
+    console.warn(`[Parser] Failed to get share page HTML: ${htmlErr.message}`);
+  }
+
+  // Fetch share list
+  let listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  if (logid) listUrl += `&dp-logid=${encodeURIComponent(logid)}`;
+
+  const listRes = await axios.get(listUrl, {
+    timeout: 3000,
+    headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+  });
+
+  const listErrno = listRes.data.errno ?? listRes.data.code ?? -1;
+  if (listErrno !== 0) {
+    throw new Error(`Share list error: ${listRes.data.errmsg} (${listErrno})`);
+  }
+
+  const fileList = listRes.data.list || [];
+  if (fileList.length === 0) throw new Error("No files found in this share link.");
+
+  const videoExtensions = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
+  let file = fileList.find(f => videoExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
+  if (!file) file = fileList[0];
+
+  const shareid = String(listRes.data.shareid || listRes.data.share_id || "");
+  const ukVal = String(listRes.data.uk || uk || "");
+  const tsVal = String(listRes.data.server_time || timestamp || "");
+  const fid = String(file.fs_id || file.fid || "");
+
+  const sizeInBytes = parseInt(file.size || "0");
+  const sizeMb = (sizeInBytes / (1024 * 1024)).toFixed(2);
+  const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
+  const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
+
+  return {
+    title: file.server_filename || "Unknown Video.mp4",
+    size: sizeText,
+    thumbnail,
+    shortUrl: shorturl,
+    fs_id: fid,
+    jsToken,
+    logid,
+    shareid,
+    uk: ukVal,
+    sign,
+    timestamp: tsVal,
+    file_dlink: file.dlink || null
+  };
+}
+
+/**
+ * Resolves the final download/play link using local metadata with CF Worker (Strategy 1)
+ * or direct /share/download API requests (Strategy 2).
+ */
+async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl) {
+  const { title, size, thumbnail, fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal, file_dlink } = metadata;
+
+  // If dlink already in list response (for some premium files/environments)
+  if (file_dlink) {
+    console.log(`[Parser] Direct API returned dlink in list response!`);
+    return {
+      title, size, thumbnail, dlink: file_dlink, shortUrl: shorturl,
+      fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
+    };
+  }
+
+  // Strategy 1: Call Cloudflare Worker (hybrid resolve_download mode)
+  if (customProxy) {
+    console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
+    try {
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve_download&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid=${fid}&ndus=${encodeURIComponent(ndus || '')}`;
+      const resolverResponse = await axios.get(resolverUrl, {
+        timeout: 3000,
+        headers: { "User-Agent": UA }
+      });
+
+      const result = resolverResponse.data;
+
+      if (!result.error && result.dlink) {
+        console.log(`[Parser] CF Worker hybrid resolver SUCCESS. dlink obtained.`);
+        return {
+          title, size, thumbnail, dlink: result.dlink, shortUrl: shorturl,
+          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
+        };
+      }
+      console.warn(`[Parser] CF Worker hybrid resolver returned error: ${result.errmsg} (${result.errno}). Trying direct fallback...`);
+    } catch (proxyErr) {
+      console.warn(`[Parser] CF Worker hybrid resolver failed: ${proxyErr.message}. Trying direct fallback...`);
+    }
+  }
+
+  // Strategy 2: Try direct /share/download call (if worker failed or not configured)
+  if (sign && shareid && ukVal && fid) {
+    console.log(`[Parser] Trying direct /share/download...`);
+    try {
+      const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+      const dlRes = await axios.get(dlUrl, {
+        timeout: 3000,
+        maxRedirects: 0,
+        validateStatus: (s) => true,
+        headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+      });
+
+      if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
+        const dlink = dlRes.headers.location;
+        console.log(`[Parser] Direct /share/download redirect gave dlink!`);
+        return {
+          title, size, thumbnail, dlink, shortUrl: shorturl,
+          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
+        };
+      }
+
+      const dlData = dlRes.data;
+      if (dlData && dlData.errno === 0 && dlData.dlink) {
+        console.log(`[Parser] Direct /share/download returned dlink in JSON!`);
+        return {
+          title, size, thumbnail, dlink: dlData.dlink, shortUrl: shorturl,
+          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
+        };
+      }
+      throw new Error(`Direct /share/download failed: errno=${dlData?.errno}, errmsg=${dlData?.errmsg}`);
+    } catch (dlErr) {
+      throw new Error(`Direct /share/download error: ${dlErr.message}`);
+    }
+  }
+
+  throw new Error("No local metadata resolution strategy succeeded.");
+}
+
+/**
+ * Resolves the final download/play link using the Legacy Worker Proxy (Strategy 3).
+ * This acts as the final fallback and runs entirely on the Cloudflare edge to bypass local server blocks.
+ */
+async function resolveWithLegacyProxy(shorturl, ndus) {
+  const proxyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
+  const proxyResponse = await axios.get(proxyUrl, {
+    timeout: 4000,
+    headers: {
+      "Cookie": `ndus=${ndus};`,
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+  });
+
+  const upstream = proxyResponse.data?.upstream || proxyResponse.data?.data;
+  if (!upstream) throw new Error("Proxy response is missing upstream or data property.");
+
+  const errno = upstream.errno ?? upstream.code ?? -1;
+  if (errno !== 0) {
+    let msg = `TeraBox API (via Proxy) returned error (code ${errno})`;
+    if (upstream.errmsg) msg = `${upstream.errmsg} (${errno})`;
+    throw new Error(msg);
+  }
+
+  const list = upstream.list;
+  if (!list || list.length === 0) throw new Error("No files found in this share link (via Proxy).");
+
+  const videoExtensions = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
+  let file = list.find(f => videoExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
+  if (!file) file = list[0];
+
+  const sizeInBytes = parseInt(file.size || "0");
+  const sizeMb = (sizeInBytes / (1024 * 1024)).toFixed(2);
+  const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
+  const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
+
+  if (!file.dlink) throw new Error("Direct download link (dlink) not found in TeraBox response (via Proxy).");
+
+  const shareidVal = upstream.shareid || upstream.share_id || "";
+  const ukVal2 = upstream.uk || "";
+  const timeVal = upstream.server_time || "";
+
+  console.log(`[Parser] Successfully parsed using legacy proxy fallback.`);
+  return {
+    title: file.server_filename || "Unknown Video.mp4",
+    size: sizeText,
+    thumbnail,
+    dlink: file.dlink,
+    shortUrl: shorturl,
+    fs_id: file.fs_id || file.fid || "",
+    jsToken: "",
+    logid: "",
+    shareid: String(shareidVal),
+    uk: String(ukVal2),
+    sign: "",
+    timestamp: String(timeVal)
+  };
+}
+
+/**
  * Parses a TeraBox share link and extracts metadata & download link.
  * Strategy:
  *   1. If STREAM_PROXY_URL configured → call CF Worker ?mode=resolve (edge IPs bypass blocks)
@@ -157,201 +400,62 @@ async function parseTeraBoxLink(shareUrl, ndus) {
 
   console.log(`[Parser] Resolving shorturl: ${shorturl}`);
 
-  // ── STEP 1: Fetch metadata locally on Vercel (which is not blocked for HTML/list) ──
-  let sign = "", timestamp = "", uk = "", jsToken = "", logid = "";
+  const cacheKey = `meta_${shorturl}`;
+  let metadata = null;
 
-  try {
-    const htmlRes = await axios.get(sharePage, {
-      timeout: 8000,
-      maxRedirects: 5,
-      responseType: 'text',
-      headers: { "User-Agent": UA, "Cookie": cookieStr, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8" }
-    });
-    const html = htmlRes.data;
-
-    // Extract jsToken
-    const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
-    const fn2 = html.match(/fn\("([^"]+)"\)/);
-    if (fn1) jsToken = fn1[1];
-    else if (fn2) jsToken = fn2[1];
-
-    logid = findBetween(html, "dp-logid=", "&") || "";
-    if (!logid) { const m = html.match(/dp-logid=([^&"'\s]+)/); if (m) logid = m[1]; }
-
-    // Robust og:image match (handles attribute order and quote variations)
-    const ogMatch = html.match(/<meta[^>]*property=['"]og:image['"][^>]*content=['"]([^'"]*)['"]/) ||
-                    html.match(/<meta[^>]*content=['"]([^'"]*)['"][^>]*property=['"]og:image['"]/) ||
-                    html.match(/<meta property="og:image" content="(.*?)"/);
-    if (ogMatch) {
-      try {
-        const u = new URL(ogMatch[1].replace(/&amp;/g, '&'));
-        sign = u.searchParams.get("sign") || "";
-        timestamp = u.searchParams.get("time") || "";
-        uk = u.searchParams.get("vuk") || "";
-      } catch (_) {}
-    }
-    console.log(`[Parser] HTML extracted: jsToken=${jsToken ? 'YES' : 'NO'}, sign=${sign ? 'YES' : 'NO'}, uk=${uk}`);
-  } catch (htmlErr) {
-    console.warn(`[Parser] Failed to get share page HTML: ${htmlErr.message}`);
+  // Try to retrieve cached metadata first
+  const cachedMeta = metadataCache.get(cacheKey);
+  if (cachedMeta && Date.now() < cachedMeta.expiry) {
+    console.log(`[Parser Cache] Hit metadata cache for shorturl: ${shorturl}`);
+    metadata = cachedMeta.data;
   }
 
-  // Fetch share list
-  let listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
-  if (logid) listUrl += `&dp-logid=${encodeURIComponent(logid)}`;
-
-  const listRes = await axios.get(listUrl, {
-    timeout: 10000,
-    headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
-  });
-
-  const listErrno = listRes.data.errno ?? listRes.data.code ?? -1;
-  if (listErrno !== 0) {
-    throw new Error(`Share list error: ${listRes.data.errmsg} (${listErrno})`);
-  }
-
-  const fileList = listRes.data.list || [];
-  if (fileList.length === 0) throw new Error("No files found in this share link.");
-
-  const videoExtensions = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
-  let file = fileList.find(f => videoExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
-  if (!file) file = fileList[0];
-
-  const shareid = String(listRes.data.shareid || listRes.data.share_id || "");
-  const ukVal = String(listRes.data.uk || uk || "");
-  const tsVal = String(listRes.data.server_time || timestamp || "");
-  const fid = String(file.fs_id || file.fid || "");
-
-  const sizeInBytes = parseInt(file.size || "0");
-  const sizeMb = (sizeInBytes / (1024 * 1024)).toFixed(2);
-  const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
-  const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
-
-  // If dlink already in list response (for some premium files/environments)
-  if (file.dlink) {
-    console.log(`[Parser] Direct API returned dlink in list response!`);
-    return {
-      title: file.server_filename || "Unknown Video.mp4",
-      size: sizeText, thumbnail, dlink: file.dlink, shortUrl: shorturl,
-      fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
-    };
-  }
-
-  // ── STEP 2: Resolve dlink using CF Worker / Direct Fallback / Legacy Proxy ──
-
-  // Strategy 1: Call Cloudflare Worker (hybrid resolve_download mode)
-  if (customProxy) {
-    console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
+  // If we have cached metadata, try local resolve (Strategy 1 & 2) first, and fallback to Strategy 3 on error.
+  let localResolveError = null;
+  if (metadata) {
     try {
-      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve_download&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid=${fid}&ndus=${encodeURIComponent(ndus || '')}`;
-      const resolverResponse = await axios.get(resolverUrl, {
-        timeout: 20000,
-        headers: { "User-Agent": UA }
-      });
-
-      const result = resolverResponse.data;
-
-      if (!result.error && result.dlink) {
-        console.log(`[Parser] CF Worker hybrid resolver SUCCESS. dlink obtained.`);
-        return {
-          title: file.server_filename || "Unknown Video.mp4",
-          size: sizeText, thumbnail, dlink: result.dlink, shortUrl: shorturl,
-          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
-        };
-      }
-      console.warn(`[Parser] CF Worker hybrid resolver returned error: ${result.errmsg} (${result.errno}). Trying direct fallback...`);
-    } catch (proxyErr) {
-      console.warn(`[Parser] CF Worker hybrid resolver failed: ${proxyErr.message}. Trying direct fallback...`);
+      return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+    } catch (err) {
+      console.warn(`[Parser] Cached metadata resolution failed: ${err.message}. Trying legacy proxy fallback...`);
+      localResolveError = err;
     }
-  }
-
-  // Strategy 2: Try direct /share/download call (if worker failed or not configured)
-  if (sign && shareid && ukVal && fid) {
-    console.log(`[Parser] Trying direct /share/download...`);
+  } else {
+    // If not cached, try to fetch metadata locally and resolve
     try {
-      const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
-      const dlRes = await axios.get(dlUrl, {
-        timeout: 10000,
-        maxRedirects: 0,
-        validateStatus: (s) => true,
-        headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
-      });
+      metadata = await fetchMetadataLocally(shorturl, cookieStr, UA, sharePage);
+      // Cache immediately upon successful fetch
+      metadataCache.set(cacheKey, { data: metadata, expiry: Date.now() + 60 * 60 * 1000 });
 
-      if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
-        const dlink = dlRes.headers.location;
-        console.log(`[Parser] Direct /share/download redirect gave dlink!`);
-        return {
-          title: file.server_filename || "Unknown Video.mp4",
-          size: sizeText, thumbnail, dlink, shortUrl: shorturl,
-          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
-        };
-      }
-
-      const dlData = dlRes.data;
-      if (dlData && dlData.errno === 0 && dlData.dlink) {
-        console.log(`[Parser] Direct /share/download returned dlink in JSON!`);
-        return {
-          title: file.server_filename || "Unknown Video.mp4",
-          size: sizeText, thumbnail, dlink: dlData.dlink, shortUrl: shorturl,
-          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
-        };
-      }
-      console.warn(`[Parser] Direct /share/download failed: errno=${dlData?.errno}, errmsg=${dlData?.errmsg}`);
-    } catch (dlErr) {
-      console.warn(`[Parser] Direct /share/download error: ${dlErr.message}`);
+      return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+    } catch (err) {
+      console.warn(`[Parser] Local metadata fetch/resolution failed: ${err.message}. Trying legacy proxy fallback...`);
+      localResolveError = err;
     }
   }
 
   // Strategy 3: Legacy Cloudflare proxy fallback (our final fallback)
   console.log(`[Parser] Trying legacy proxy fallback...`);
   try {
-    const proxyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
-    const proxyResponse = await axios.get(proxyUrl, {
-      timeout: 15000,
-      headers: {
-        "Cookie": `ndus=${ndus};`,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
-
-    const upstream = proxyResponse.data?.upstream || proxyResponse.data?.data;
-    if (!upstream) throw new Error("Proxy response is missing upstream or data property.");
-
-    const errno = upstream.errno ?? upstream.code ?? -1;
-    if (errno !== 0) {
-      let msg = `TeraBox API (via Proxy) returned error (code ${errno})`;
-      if (upstream.errmsg) msg = `${upstream.errmsg} (${errno})`;
-      throw new Error(msg);
-    }
-
-    const list = upstream.list;
-    if (!list || list.length === 0) throw new Error("No files found in this share link (via Proxy).");
-
-    const videoExtensions = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
-    let file = list.find(f => videoExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
-    if (!file) file = list[0];
-
-    const sizeInBytes = parseInt(file.size || "0");
-    const sizeMb = (sizeInBytes / (1024 * 1024)).toFixed(2);
-    const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
-    const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
-
-    if (!file.dlink) throw new Error("Direct download link (dlink) not found in TeraBox response (via Proxy).");
-
-    const shareid = upstream.shareid || upstream.share_id || "";
-    const ukVal = upstream.uk || "";
-    const timeVal = upstream.server_time || "";
-
-    console.log(`[Parser] Successfully parsed using legacy proxy fallback.`);
-    return {
-      title: file.server_filename || "Unknown Video.mp4",
-      size: sizeText, thumbnail, dlink: file.dlink, shortUrl: shorturl,
-      fs_id: file.fs_id || file.fid || "",
-      jsToken: "", logid: "",
-      shareid: String(shareid),
-      uk: String(ukVal),
-      sign: "",
-      timestamp: String(timeVal)
+    const result = await resolveWithLegacyProxy(shorturl, ndus);
+    
+    // Extract metadata from the proxy response to populate cache for future requests
+    const legacyMetadata = {
+      title: result.title,
+      size: result.size,
+      thumbnail: result.thumbnail,
+      shortUrl: result.shortUrl,
+      fs_id: result.fs_id,
+      jsToken: result.jsToken,
+      logid: result.logid,
+      shareid: result.shareid,
+      uk: result.uk,
+      sign: result.sign,
+      timestamp: result.timestamp,
+      file_dlink: null
     };
+    metadataCache.set(cacheKey, { data: legacyMetadata, expiry: Date.now() + 60 * 60 * 1000 });
+    
+    return result;
   } catch (proxyErr) {
     console.error(`[Parser] All strategies failed. Last error:`, proxyErr.message);
     const details = proxyErr.response?.data?.details || proxyErr.response?.data;
@@ -360,7 +464,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       const errNo = details.errno || details.code || '';
       throw new Error(`${errMsg} (${errNo})`);
     }
-    throw new Error(`Proxy fallback failed: ${proxyErr.message}`);
+    throw localResolveError || proxyErr;
   }
 }
 
