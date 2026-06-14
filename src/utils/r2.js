@@ -121,13 +121,7 @@ function getR2PublicUrl(key) {
   if (process.env.R2_PUBLIC_URL) {
     return `${process.env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`;
   }
-  if (ENDPOINT) {
-    const match = ENDPOINT.match(/https:\/\/([a-z0-9]+)\.r2\.cloudflarestorage\.com/i);
-    if (match && match[1]) {
-      return `https://pub-${match[1]}.r2.dev/${key}`;
-    }
-  }
-  return `https://pub-2f9b1b03585c4c2e1414dd0e60536272.r2.dev/${key}`;
+  return `https://pub-779fcd2844564f4c9dfcb4f210429305.r2.dev/${key}`;
 }
 
 module.exports = {
