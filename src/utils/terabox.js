@@ -413,11 +413,19 @@ function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
   return `${streamBaseUrl}?token=${encodeURIComponent(token)}&file_name=${fileName}`;
 }
 
+/**
+ * Builds a dynamic thumbnail proxy URL.
+ */
+function buildThumbnailUrl(protocol, host, videoId) {
+  return `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+}
+
 module.exports = {
   extractShortUrl,
   extractFullToken,
   parseTeraBoxLink,
   encryptStreamToken,
   decryptStreamToken,
-  buildProxyStreamUrl
+  buildProxyStreamUrl,
+  buildThumbnailUrl
 };

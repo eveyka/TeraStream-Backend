@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { buildThumbnailUrl } = require('../utils/terabox');
 
 // 1. POST /api/playlist/create
 // Create a new playlist
@@ -185,7 +186,11 @@ router.get('/:id', checkAuth(true), async (req, res) => {
       for (const videoId of playlist.videoIds) {
         const videoDoc = await db.collection('videos').doc(videoId).get();
         if (videoDoc.exists) {
-          resolvedVideos.push(videoDoc.data());
+          const vData = videoDoc.data();
+          const host = req.get('host');
+          const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+          vData.thumbnail = buildThumbnailUrl(protocol, host, videoId);
+          resolvedVideos.push(vData);
         }
       }
     }

@@ -4,8 +4,8 @@ const crypto = require('crypto');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { checkApiKey } = require('../middleware/apiKey');
-const { parseTeraBoxLink, buildProxyStreamUrl } = require('../utils/terabox');
-const { getSystemNdusCookie } = require('./admin');
+const { parseTeraBoxLink, buildProxyStreamUrl, buildThumbnailUrl } = require('../utils/terabox');
+const { parseWithCookieRotation } = require('./video');
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -99,17 +99,14 @@ router.get('/parse', checkApiKey, async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Url query parameter is required.' });
   }
 
-  const systemNdus = await getSystemNdusCookie();
-  const activeNdus = systemNdus || '';
-
   try {
-    const parsedData = await parseTeraBoxLink(url, activeNdus);
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
 
     // Prepare Firestore Cache Object
     const videoCache = {
@@ -137,6 +134,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
     } else {
       await videoRef.update({
         rawUrl: url,
+        thumbnail: parsedData.thumbnail || "",
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
         parsedAt: new Date()
@@ -151,7 +149,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
         rawUrl: url,
         title: parsedData.title,
         size: parsedData.size,
-        thumbnail: parsedData.thumbnail,
+        thumbnail: buildThumbnailUrl(protocol, host, videoId),
         streamUrl: proxyStreamUrl,
         dlink: parsedData.dlink
       }

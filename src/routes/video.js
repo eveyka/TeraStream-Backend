@@ -4,11 +4,11 @@ const axios = require('axios');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
-const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken } = require('../utils/terabox');
+const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl } = require('../utils/terabox');
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie, getSystemNdusCookie } = require('./admin');
+const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -43,6 +43,57 @@ function getProtocol(req) {
   return req.headers['x-forwarded-proto'] || req.protocol || 'https';
 }
 
+/**
+ * Resolves a TeraBox link using a rotation pool of active cookies.
+ * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
+ */
+async function parseWithCookieRotation(url, reqCookie = null) {
+  // If the request explicitly provides a custom cookie (e.g. user overrides via headers/body)
+  if (reqCookie) {
+    console.log(`[Cookies] Parsing with request-provided custom cookie`);
+    const parsedData = await parseTeraBoxLink(url, reqCookie);
+    return { parsedData, activeCookie: reqCookie };
+  }
+
+  const activeCookies = await getActiveCookies();
+  if (activeCookies.length === 0) {
+    console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
+    const parsedData = await parseTeraBoxLink(url, '');
+    return { parsedData, activeCookie: '' };
+  }
+
+  let lastError = null;
+  for (const cookieObj of activeCookies) {
+    try {
+      console.log(`[Cookies] Attempting with cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
+      const parsedData = await parseTeraBoxLink(url, cookieObj.value);
+
+      // Reset failCount on success
+      if (cookieObj.failCount > 0) {
+        await db.collection('cookies').doc(cookieObj.id).update({ failCount: 0 });
+      }
+      return { parsedData, activeCookie: cookieObj.value };
+    } catch (err) {
+      console.error(`[Cookies] Cookie "${cookieObj.name}" failed: ${err.message}`);
+      lastError = err;
+
+      // Increment failCount in Firestore
+      const newFailCount = (cookieObj.failCount || 0) + 1;
+      const updates = {
+        failCount: newFailCount,
+        updatedAt: new Date()
+      };
+      if (newFailCount >= 5) {
+        updates.status = 'expired';
+        console.log(`[Cookies] Cookie "${cookieObj.name}" reached 5 failures. Moving to expired.`);
+      }
+      await db.collection('cookies').doc(cookieObj.id).update(updates);
+    }
+  }
+
+  throw lastError || new Error("All active cookies failed to resolve the TeraBox link.");
+}
+
 // 1. POST /api/video/parse
 // Parses a TeraBox share link
 router.post('/parse', checkAuth(false), async (req, res) => {
@@ -52,19 +103,16 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Share URL is required.' });
   }
 
-  // Determine cookie: custom cookie from request body/headers OR live system cookie from Firestore/env
-  // Note: if no cookie provided, the proxy fallback in parseTeraBoxLink will still attempt resolution
-  const systemNdus = await selectActiveCookie(req.user);
-  const activeNdus = userNdus || req.headers['x-terabox-cookie'] || systemNdus || '';
+  const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
 
   try {
-    const parsedData = await parseTeraBoxLink(url, activeNdus);
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeNdus, parsedData.title);
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
     // Prepare Firestore Cache Object
@@ -99,6 +147,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       // update dlink and streamUrl in case they expired
       await videoRef.update({
         rawUrl: url,
+        thumbnail: parsedData.thumbnail || "",
         dlink: parsedData.dlink,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
@@ -118,7 +167,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         rawUrl: url,
         title: parsedData.title,
         size: parsedData.size,
-        thumbnail: parsedData.thumbnail,
+        thumbnail: buildThumbnailUrl(protocol, host, videoId),
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink
@@ -176,6 +225,65 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       statusCode = 503;
     }
     res.status(statusCode).json({ status: 'error', message: userMsg });
+  }
+});
+
+// 1b. GET /api/video/thumbnail/:id
+// Re-resolves and redirects to the fresh, sign-authorized TeraBox thumbnail URL
+router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
+  const { id } = req.params;
+  try {
+    const docRef = db.collection('videos').doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).send('Video not found');
+    }
+
+    let videoData = doc.data();
+    const parsedAtTime = videoData.parsedAt?._seconds 
+      ? videoData.parsedAt._seconds * 1000 
+      : new Date(videoData.parsedAt).getTime();
+
+    // Check if the link has expired (4 hours limit)
+    if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && (videoData.rawUrl || videoData.shortUrl)) {
+      console.log(`[Thumbnail API] Video ${id} cache is older than 4 hours. Re-resolving...`);
+      try {
+        const customCookie = req.headers['x-terabox-cookie'] || null;
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+
+        const host = req.get('host');
+        const protocol = getProtocol(req);
+        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
+        const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
+
+        const updatedFields = {
+          thumbnail: freshParsed.thumbnail || "",
+          dlink: freshParsed.dlink,
+          streamUrl: proxyStreamUrl,
+          hlsMasterUrl: hlsMasterUrl,
+          uk: freshParsed.uk || "",
+          shareid: freshParsed.shareid || "",
+          sign: freshParsed.sign || "",
+          timestamp: freshParsed.timestamp || "",
+          parsedAt: new Date()
+        };
+
+        await docRef.update(updatedFields);
+        videoData = { ...videoData, ...updatedFields };
+        console.log(`[Thumbnail API] Video ${id} re-resolved successfully.`);
+      } catch (err) {
+        console.warn(`[Thumbnail API] Failed to re-resolve video ${id}:`, err.message);
+      }
+    }
+
+    if (videoData.thumbnail) {
+      return res.redirect(302, videoData.thumbnail);
+    } else {
+      return res.redirect(302, 'https://picsum.photos/300/180');
+    }
+  } catch (error) {
+    console.error('[Thumbnail API] Error:', error.message);
+    res.status(500).send('Internal Server Error');
   }
 });
 
@@ -427,6 +535,9 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
       return res.json({ status: 'success', data: [] });
     }
 
+    const host = req.get('host');
+    const protocol = getProtocol(req);
+
     // Resolve video details for each download record concurrently
     const promises = snapshot.docs.map(async (doc) => {
       const dlData = doc.data();
@@ -441,7 +552,7 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
           downloadedAt: dlData.downloadedAt,
           title: videoDoc.data().title,
           size: videoDoc.data().size,
-          thumbnail: videoDoc.data().thumbnail,
+          thumbnail: buildThumbnailUrl(protocol, host, dlData.videoId),
         };
       }
       return null;
@@ -519,16 +630,16 @@ router.get('/details', checkAuth(false), async (req, res) => {
     if ((Date.now() - parsedAtTime) > (4 * 60 * 60 * 1000) && (videoData.rawUrl || videoData.shortUrl)) {
       console.log(`[Details API] Video ${id} dlink is older than 4 hours. Re-resolving link...`);
       try {
-        const systemNdus = await selectActiveCookie(req.user);
-        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
-        const freshParsed = await parseTeraBoxLink(videoData.rawUrl || videoData.shortUrl, activeNdus);
+        const customCookie = req.headers['x-terabox-cookie'] || null;
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
         
         const host = req.get('host');
         const protocol = req.protocol;
-        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeNdus, freshParsed.title);
+        const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
         const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
         const updatedFields = {
+          thumbnail: freshParsed.thumbnail || "",
           dlink: freshParsed.dlink,
           streamUrl: proxyStreamUrl,
           hlsMasterUrl: hlsMasterUrl,
@@ -553,6 +664,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const protocol = getProtocol(req);
     const systemNdus = await selectActiveCookie(req.user);
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
+    videoData.thumbnail = buildThumbnailUrl(protocol, host, id);
     videoData.streamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, activeNdus, videoData.title);
     videoData.hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
     videoData.activeCookie = activeNdus;
@@ -601,6 +713,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
     list = list.map(v => ({
       ...v,
+      thumbnail: buildThumbnailUrl(protocol, host, v.id),
       streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
     }));
 
@@ -688,5 +801,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     }
   }
 });
+
+router.parseWithCookieRotation = parseWithCookieRotation;
 
 module.exports = router;

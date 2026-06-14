@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { buildThumbnailUrl } = require('../utils/terabox');
 
 // 1. POST /api/favorites/add
 // Add a video to user favorites
@@ -112,9 +113,13 @@ router.get('/', checkAuth(true), async (req, res) => {
       if (!favData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(favData.videoId).get();
       if (videoDoc.exists) {
+        const vData = videoDoc.data();
+        const host = req.get('host');
+        const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+        vData.thumbnail = buildThumbnailUrl(protocol, host, favData.videoId);
         return {
           savedAt: favData.savedAt,
-          ...videoDoc.data()
+          ...vData
         };
       }
       return null;

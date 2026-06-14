@@ -6,67 +6,38 @@ const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
-// Dynamic system cookies config from Firestore database (no in-memory scaling sync issues)
-async function getSystemCookies() {
+// Fetch all active cookies (status == 'active')
+async function getActiveCookies() {
   try {
-    const configDoc = await db.collection('system').doc('config').get();
-    if (configDoc.exists) {
-      const data = configDoc.data();
-      return {
-        fallback: data.ndusCookie || '',
-        premium: Array.isArray(data.premiumCookies) ? data.premiumCookies : [],
-        normal: Array.isArray(data.normalCookies) ? data.normalCookies : []
-      };
-    }
+    const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
+    const list = [];
+    snapshot.forEach(doc => {
+      list.push(doc.data());
+    });
+    return list;
   } catch (err) {
-    console.error('[Admin] Error fetching system cookies from Firestore:', err.message);
+    console.error('[Admin] Error fetching active cookies from Firestore:', err.message);
+    return [];
   }
-  return {
-    fallback: '',
-    premium: [],
-    normal: []
-  };
 }
 
 async function getSystemNdusCookie() {
-  const cookies = await getSystemCookies();
-  return cookies.fallback;
+  const cookies = await getActiveCookies();
+  if (cookies.length > 0) {
+    const idx = Math.floor(Math.random() * cookies.length);
+    return cookies[idx].value;
+  }
+  return '';
 }
 
 async function selectActiveCookie(user) {
-  const cookies = await getSystemCookies();
-  const isPremiumUser = user && user.uid !== 'guest';
-
-  if (isPremiumUser) {
-    if (cookies.premium.length > 0) {
-      // Rotate premium cookies
-      const idx = Math.floor(Math.random() * cookies.premium.length);
-      console.log(`[Cookies] Selected Premium Cookie ${idx + 1}/${cookies.premium.length} for premium user`);
-      return cookies.premium[idx];
-    }
-    // Fallback to normal cookies if premium list is empty
-    if (cookies.normal.length > 0) {
-      const idx = Math.floor(Math.random() * cookies.normal.length);
-      console.log(`[Cookies] Fallback to Normal Cookie ${idx + 1}/${cookies.normal.length} for premium user`);
-      return cookies.normal[idx];
-    }
-  } else {
-    // Guest or free user: use normal cookies
-    if (cookies.normal.length > 0) {
-      const idx = Math.floor(Math.random() * cookies.normal.length);
-      console.log(`[Cookies] Selected Normal Cookie ${idx + 1}/${cookies.normal.length} for guest/free user`);
-      return cookies.normal[idx];
-    }
-  }
-
-  // Final fallback to system main cookie
-  console.log(`[Cookies] Fallback to default system cookie`);
-  return cookies.fallback || '';
+  // All cookies are the same now. We rotate active ones.
+  return await getSystemNdusCookie();
 }
 
 // Export getters and helpers so video.js can import and use them
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
-module.exports.getSystemCookies = getSystemCookies;
+module.exports.getActiveCookies = getActiveCookies;
 module.exports.selectActiveCookie = selectActiveCookie;
 
 // Secure all admin routes
@@ -363,88 +334,89 @@ router.put('/developers/:uid', async (req, res) => {
   }
 });
 
-// 9. PUT /api/admin/system/cookie
-// Update the global TeraBox system cookies config at runtime
-router.put('/system/cookie', async (req, res) => {
-  const { ndusCookie, premiumCookies, normalCookies } = req.body;
-
+// 9. GET /api/admin/cookies
+// List all cookies (active and expired)
+router.get('/cookies', async (req, res) => {
   try {
-    const updateData = {
-      updatedAt: new Date(),
-      updatedBy: req.user?.email || 'admin'
-    };
-
-    if (ndusCookie !== undefined) {
-      if (ndusCookie.trim().length > 0 && ndusCookie.trim().length < 10) {
-        return res.status(400).json({ status: 'error', message: 'A valid fallback ndus cookie value is required.' });
-      }
-      updateData.ndusCookie = ndusCookie.trim();
-    }
-
-    if (premiumCookies !== undefined) {
-      if (!Array.isArray(premiumCookies)) {
-        return res.status(400).json({ status: 'error', message: 'premiumCookies must be an array of strings.' });
-      }
-      updateData.premiumCookies = premiumCookies.map(c => String(c).trim()).filter(c => c.length > 5);
-    }
-
-    if (normalCookies !== undefined) {
-      if (!Array.isArray(normalCookies)) {
-        return res.status(400).json({ status: 'error', message: 'normalCookies must be an array of strings.' });
-      }
-      updateData.normalCookies = normalCookies.map(c => String(c).trim()).filter(c => c.length > 5);
-    }
-
-    // Persist to Firestore config document
-    await db.collection('system').doc('config').set(updateData, { merge: true });
-
-    res.json({
-      status: 'success',
-      message: 'System cookies configuration updated successfully.',
-      data: {
-        ndusCookie: updateData.ndusCookie !== undefined ? updateData.ndusCookie : '',
-        premiumCookies: updateData.premiumCookies || [],
-        normalCookies: updateData.normalCookies || []
-      }
+    const snapshot = await db.collection('cookies').get();
+    const list = [];
+    snapshot.forEach(doc => {
+      list.push(doc.data());
     });
+    // Sort by name
+    list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    res.json({ status: 'success', data: list });
   } catch (error) {
-    console.error('[Admin API] Cookie config update error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
 
-// 10. GET /api/admin/system/cookie
-// Get current system cookies config (fallback, premium, and normal lists)
-router.get('/system/cookie', async (req, res) => {
+// 10. POST /api/admin/cookies
+// Add a new cookie
+router.post('/cookies', async (req, res) => {
+  const { name, value } = req.body;
+  if (!name || !name.trim() || !value || !value.trim()) {
+    return res.status(400).json({ status: 'error', message: 'Name and Cookie Value are required.' });
+  }
+
   try {
-    const cookies = await getSystemCookies();
-    const currentCookie = cookies.fallback || '';
-    
-    // Determine active cookie preview and status based on both fallback and pools
-    const hasPremium = cookies.premium.length > 0;
-    const hasNormal = cookies.normal.length > 0;
-    const hasSystemCookie = !!currentCookie || hasPremium || hasNormal;
-    
-    let cookiePreview = 'NOT SET';
-    if (currentCookie) {
-      cookiePreview = `${currentCookie.substring(0, 8)}...${currentCookie.slice(-4)}`;
-    } else if (hasPremium || hasNormal) {
-      const parts = [];
-      if (hasPremium) parts.push(`${cookies.premium.length} Premium`);
-      if (hasNormal) parts.push(`${cookies.normal.length} Normal`);
-      cookiePreview = `Pool (${parts.join(', ')})`;
+    const cookieId = `ck_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const newCookie = {
+      id: cookieId,
+      name: name.trim(),
+      value: value.trim(),
+      status: 'active',
+      failCount: 0,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+    await db.collection('cookies').doc(cookieId).set(newCookie);
+    res.status(201).json({ status: 'success', message: 'Cookie added successfully.', data: newCookie });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 11. PUT /api/admin/cookies/:id
+// Update a cookie's details (or reactivate/fix it)
+router.put('/cookies/:id', async (req, res) => {
+  const { id } = req.params;
+  const { name, value, status } = req.body;
+
+  try {
+    const docRef = db.collection('cookies').doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Cookie not found.' });
     }
 
-    res.json({
-      status: 'success',
-      data: {
-        hasSystemCookie,
-        cookiePreview,
-        source: hasSystemCookie ? 'Firestore (live)' : 'NOT SET',
-        premiumCookies: cookies.premium,
-        normalCookies: cookies.normal
+    const updates = { updatedAt: new Date() };
+    if (name !== undefined) updates.name = name.trim();
+    if (value !== undefined) {
+      updates.value = value.trim();
+      updates.failCount = 0;
+      updates.status = 'active';
+    } else if (status !== undefined) {
+      updates.status = status;
+      if (status === 'active') {
+        updates.failCount = 0;
       }
-    });
+    }
+
+    await docRef.update(updates);
+    res.json({ status: 'success', message: 'Cookie updated successfully.' });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 12. DELETE /api/admin/cookies/:id
+// Delete a cookie
+router.delete('/cookies/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await db.collection('cookies').doc(id).delete();
+    res.json({ status: 'success', message: 'Cookie deleted successfully.' });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
   }
@@ -453,5 +425,5 @@ router.get('/system/cookie', async (req, res) => {
 // Export both the router and the cookie getters/helpers
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
-module.exports.getSystemCookies = getSystemCookies;
+module.exports.getActiveCookies = getActiveCookies;
 module.exports.selectActiveCookie = selectActiveCookie;

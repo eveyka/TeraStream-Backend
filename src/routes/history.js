@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { buildThumbnailUrl } = require('../utils/terabox');
 
 // 1. GET /api/history
 // Get user watch history
@@ -25,11 +26,15 @@ router.get('/', checkAuth(true), async (req, res) => {
       if (!histData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(histData.videoId).get();
       if (videoDoc.exists) {
+        const vData = videoDoc.data();
+        const host = req.get('host');
+        const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+        vData.thumbnail = buildThumbnailUrl(protocol, host, histData.videoId);
         return {
           progress: histData.progress || 0,
           duration: histData.duration || 0,
           watchedAt: histData.watchedAt,
-          ...videoDoc.data()
+          ...vData
         };
       }
       return null;
