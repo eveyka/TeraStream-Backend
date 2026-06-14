@@ -477,20 +477,51 @@ router.post('/play', checkAuth(false), async (req, res) => {
 // 4. POST /api/video/download
 // Track video download request
 router.post('/download', checkAuth(false), async (req, res) => {
-  const { videoId } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
     const videoRef = db.collection('videos').doc(videoId);
     const videoDoc = await videoRef.get();
     
+    let videoData = null;
+    
     if (!videoDoc.exists) {
-      return res.status(404).json({ status: 'error', message: 'Video not found' });
-    }
+      // Create and save the video document in Firestore upon its very first download
+      if (!rawUrl || !title) {
+        return res.status(400).json({ 
+          status: 'error', 
+          message: 'Video metadata (title, rawUrl) is missing. Cannot register video on download.' 
+        });
+      }
 
-    // Increment downloads count in video doc
-    const currentDownloads = videoDoc.data().downloadsCount || 0;
-    await videoRef.update({ downloadsCount: currentDownloads + 1 });
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+
+      videoData = {
+        id: videoId,
+        shortUrl: shortUrl || "",
+        rawUrl: rawUrl,
+        fs_id: fs_id || "",
+        title: title,
+        size: size || "",
+        thumbnail: permanentThumbnailUrl,
+        parsedAt: new Date(),
+        viewsCount: 0,
+        downloadsCount: 1,
+        likesCount: 0,
+        isFeatured: false
+      };
+      await videoRef.set(videoData);
+      console.log(`[Video Download] Registered video ${videoId} in Firestore on download.`);
+    } else {
+      videoData = videoDoc.data();
+      // Increment downloads count in video doc
+      const currentDownloads = videoData.downloadsCount || 0;
+      await videoRef.update({ downloadsCount: currentDownloads + 1 });
+      videoData.downloadsCount = currentDownloads + 1;
+    }
 
     // Track download record
     const uid = req.user ? req.user.uid : 'guest';
