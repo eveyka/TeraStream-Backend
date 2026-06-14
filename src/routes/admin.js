@@ -167,6 +167,57 @@ router.put('/users/ban', async (req, res) => {
   }
 });
 
+// 3.1 PUT /api/admin/users/role
+// Update user's role (user, premium, admin)
+router.put('/users/role', async (req, res) => {
+  const { uid, role } = req.body;
+
+  if (!uid || !role) {
+    return res.status(400).json({ status: 'error', message: 'uid and role are required.' });
+  }
+
+  if (!['admin', 'user', 'premium'].includes(role)) {
+    return res.status(400).json({ status: 'error', message: 'Invalid role provided. Role must be user, premium, or admin.' });
+  }
+
+  try {
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+
+    if (!userDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'User not found.' });
+    }
+
+    const userData = userDoc.data();
+    if (userData.role === 'admin' && req.user.uid !== uid) {
+      return res.status(403).json({ status: 'error', message: 'Other administrators roles cannot be modified.' });
+    }
+
+    const updates = { role };
+    if (role === 'premium') {
+      const expiresAt = new Date();
+      expiresAt.setDate(expiresAt.getDate() + 30);
+      updates.premiumPlan = {
+        planName: 'Admin Granted Premium',
+        status: 'active',
+        pricePaid: 0,
+        expiresAt: expiresAt
+      };
+    } else if (role === 'user') {
+      updates.premiumPlan = null;
+    }
+
+    await userRef.update(updates);
+
+    res.json({
+      status: 'success',
+      message: `User role updated to ${role} successfully.`
+    });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 4. DELETE /api/admin/users/delete
 // Delete user completely
 router.delete('/users/delete', async (req, res) => {

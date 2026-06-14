@@ -72,4 +72,48 @@ router.delete('/profile', checkAuth(true), async (req, res) => {
   }
 });
 
+// 4. POST /api/users/upgrade-premium
+// Upgrade user to premium status (simulated success)
+router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
+  const { planName, pricePaid } = req.body;
+  const uid = req.user.uid;
+
+  if (req.user.role === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest profiles cannot be upgraded.' });
+  }
+
+  try {
+    const userRef = db.collection('users').doc(uid);
+    
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 30); // 30 days validity
+
+    const premiumPlan = {
+      planName: planName || 'Pro Plan',
+      status: 'active',
+      pricePaid: parseFloat(pricePaid) || 99,
+      expiresAt: expiresAt
+    };
+
+    // Update user's role to premium and store plan details
+    await userRef.update({
+      role: 'premium',
+      premiumPlan: premiumPlan
+    });
+
+    // Fetch updated profile
+    const updatedDoc = await userRef.get();
+    
+    res.json({
+      status: 'success',
+      message: 'Successfully upgraded to Premium!',
+      data: updatedDoc.data()
+    });
+  } catch (error) {
+    console.error('[Users API] Premium upgrade error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to complete premium upgrade.' });
+  }
+});
+
 module.exports = router;
+
