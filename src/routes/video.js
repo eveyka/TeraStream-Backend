@@ -9,7 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
-const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2 } = require('../utils/r2');
+const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -161,7 +161,51 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
-    const permanentThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
+    // Upload thumbnail immediately to Cloudflare R2
+    const r2Key = `thumbnails/${videoId}.jpg`;
+    let finalThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
+    
+    if (parsedData.thumbnail) {
+      console.log(`[Parse API] Uploading thumbnail to R2 for video ${videoId}...`);
+      const success = await uploadFromUrlToR2(parsedData.thumbnail, r2Key);
+      if (success) {
+        finalThumbnailUrl = getR2PublicUrl(r2Key);
+        console.log(`[Parse API] Thumbnail uploaded successfully. R2 URL: ${finalThumbnailUrl}`);
+      }
+    }
+
+    // Immediately cache/register video details in Firestore during parse step
+    const videoRef = db.collection('videos').doc(videoId);
+    const videoDoc = await videoRef.get();
+    
+    if (!videoDoc.exists) {
+      const videoCache = {
+        id: videoId,
+        shortUrl: parsedData.shortUrl || "",
+        rawUrl: url,
+        fs_id: parsedData.fs_id || "",
+        title: parsedData.title,
+        size: parsedData.size || "",
+        thumbnail: finalThumbnailUrl,
+        parsedAt: new Date(),
+        viewsCount: 0,
+        downloadsCount: 0,
+        likesCount: 0,
+        isFeatured: false
+      };
+      await videoRef.set(videoCache);
+      console.log(`[Parse API] Registered video ${videoId} in Firestore during parsing.`);
+    } else {
+      // If it exists, update the thumbnail field if it is missing or generic
+      const curData = videoDoc.data();
+      if (!curData.thumbnail || curData.thumbnail.includes('/api/video/thumbnail/') || curData.thumbnail.includes('picsum.photos')) {
+        await videoRef.update({
+          thumbnail: finalThumbnailUrl,
+          parsedAt: new Date()
+        });
+        console.log(`[Parse API] Updated thumbnail for video ${videoId} to R2 URL in Firestore.`);
+      }
+    }
 
     res.json({
       status: 'success',
@@ -172,7 +216,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         fs_id: parsedData.fs_id || "",
         title: parsedData.title,
         size: parsedData.size,
-        thumbnail: permanentThumbnailUrl,
+        thumbnail: finalThumbnailUrl,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink
@@ -437,6 +481,10 @@ router.post('/play', checkAuth(false), async (req, res) => {
     const videoRef = db.collection('videos').doc(videoId);
     const videoDoc = await videoRef.get();
     
+    const host = req.get('host');
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+    const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+
     if (!videoDoc.exists) {
       // Create and save the video document in Firestore upon its very first play
       if (!rawUrl || !title) {
@@ -446,10 +494,6 @@ router.post('/play', checkAuth(false), async (req, res) => {
         });
       }
 
-      const host = req.get('host');
-      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
-
       const videoCache = {
         id: videoId,
         shortUrl: shortUrl || "",
@@ -457,6 +501,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
         fs_id: fs_id || "",
         title: title,
         size: size || "",
+        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
         viewsCount: 1,
         downloadsCount: 0,
@@ -468,7 +513,13 @@ router.post('/play', checkAuth(false), async (req, res) => {
     } else {
       // Increment views count in video doc
       const currentViews = videoDoc.data().viewsCount || 0;
-      await videoRef.update({ viewsCount: currentViews + 1 });
+      const updates = { viewsCount: currentViews + 1 };
+      
+      const currentData = videoDoc.data();
+      if (thumbnail && (!currentData.thumbnail || currentData.thumbnail.includes('/api/video/thumbnail/') || currentData.thumbnail.includes('picsum.photos'))) {
+        updates.thumbnail = thumbnail;
+      }
+      await videoRef.update(updates);
     }
 
     // If user is logged in (not guest), save/update history
@@ -522,6 +573,10 @@ router.post('/download', checkAuth(false), async (req, res) => {
         });
       }
 
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+
       videoData = {
         id: videoId,
         shortUrl: shortUrl || "",
@@ -529,6 +584,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
         fs_id: fs_id || "",
         title: title,
         size: size || "",
+        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
         viewsCount: 0,
         downloadsCount: 1,
@@ -541,7 +597,13 @@ router.post('/download', checkAuth(false), async (req, res) => {
       videoData = videoDoc.data();
       // Increment downloads count in video doc
       const currentDownloads = videoData.downloadsCount || 0;
-      await videoRef.update({ downloadsCount: currentDownloads + 1 });
+      const updates = { downloadsCount: currentDownloads + 1 };
+      
+      if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
+        updates.thumbnail = thumbnail;
+        videoData.thumbnail = thumbnail;
+      }
+      await videoRef.update(updates);
       videoData.downloadsCount = currentDownloads + 1;
     }
 
@@ -622,7 +684,7 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
           downloadedAt: dlData.downloadedAt,
           title: videoDoc.data().title,
           size: videoDoc.data().size,
-          thumbnail: buildThumbnailUrl(protocol, host, dlData.videoId),
+          thumbnail: videoDoc.data().thumbnail || buildThumbnailUrl(protocol, host, dlData.videoId),
         };
       }
       return null;
@@ -699,7 +761,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       console.log(`[Details API] Fetching preview details only (bypass parsing) for video ${id}`);
       const runtimeVideoData = {
         ...videoData,
-        thumbnail: buildThumbnailUrl(protocol, host, id),
+        thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
         streamUrl: "",
         hlsMasterUrl: "",
         dlink: "",
@@ -724,7 +786,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     // Return the dynamically populated video data
     const runtimeVideoData = {
       ...videoData,
-      thumbnail: buildThumbnailUrl(protocol, host, id),
+      thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshParsed.dlink,
@@ -780,7 +842,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
     list = list.map(v => ({
       ...v,
-      thumbnail: buildThumbnailUrl(protocol, host, v.id),
+      thumbnail: v.thumbnail || buildThumbnailUrl(protocol, host, v.id),
       streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
     }));
 

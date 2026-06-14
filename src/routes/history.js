@@ -29,7 +29,7 @@ router.get('/', checkAuth(true), async (req, res) => {
         const vData = videoDoc.data();
         const host = req.get('host');
         const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-        vData.thumbnail = buildThumbnailUrl(protocol, host, histData.videoId);
+        vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, histData.videoId);
         return {
           progress: histData.progress || 0,
           duration: histData.duration || 0,

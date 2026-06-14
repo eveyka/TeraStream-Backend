@@ -112,9 +112,28 @@ async function uploadFromUrlToR2(imageUrl, r2Key) {
   }
 }
 
+/**
+ * Resolves the public URL of a file key in the R2 bucket.
+ * @param {string} key - File path key inside bucket.
+ * @returns {string}
+ */
+function getR2PublicUrl(key) {
+  if (process.env.R2_PUBLIC_URL) {
+    return `${process.env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}`;
+  }
+  if (ENDPOINT) {
+    const match = ENDPOINT.match(/https:\/\/([a-z0-9]+)\.r2\.cloudflarestorage\.com/i);
+    if (match && match[1]) {
+      return `https://pub-${match[1]}.r2.dev/${key}`;
+    }
+  }
+  return `https://pub-2f9b1b03585c4c2e1414dd0e60536272.r2.dev/${key}`;
+}
+
 module.exports = {
   fileExistsInR2,
   uploadToR2,
   getFileStreamFromR2,
-  uploadFromUrlToR2
+  uploadFromUrlToR2,
+  getR2PublicUrl
 };

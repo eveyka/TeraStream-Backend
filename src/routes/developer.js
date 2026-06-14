@@ -5,6 +5,7 @@ const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { checkApiKey } = require('../middleware/apiKey');
 const { parseTeraBoxLink, buildProxyStreamUrl, buildThumbnailUrl } = require('../utils/terabox');
+const { uploadFromUrlToR2, getR2PublicUrl } = require('../utils/r2');
 const { parseWithCookieRotation } = require('./video');
 
 /**
@@ -108,7 +109,18 @@ router.get('/parse', checkApiKey, async (req, res) => {
     const protocol = req.protocol;
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
 
-    const permanentThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
+    // Upload thumbnail immediately to Cloudflare R2
+    const r2Key = `thumbnails/${videoId}.jpg`;
+    let finalThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
+    
+    if (parsedData.thumbnail) {
+      console.log(`[Developer API] Uploading thumbnail to R2 for video ${videoId}...`);
+      const success = await uploadFromUrlToR2(parsedData.thumbnail, r2Key);
+      if (success) {
+        finalThumbnailUrl = getR2PublicUrl(r2Key);
+        console.log(`[Developer API] Thumbnail uploaded successfully. R2 URL: ${finalThumbnailUrl}`);
+      }
+    }
 
     // Prepare Firestore Cache Object (only store non-expiring metadata and Raw URL)
     const videoCache = {
@@ -118,7 +130,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
       fs_id: parsedData.fs_id || "",
       title: parsedData.title,
       size: parsedData.size,
-      thumbnail: permanentThumbnailUrl,
+      thumbnail: finalThumbnailUrl,
       parsedAt: new Date(),
       viewsCount: 0,
       downloadsCount: 0,
@@ -131,13 +143,19 @@ router.get('/parse', checkApiKey, async (req, res) => {
     const doc = await videoRef.get();
     if (!doc.exists) {
       await videoRef.set(videoCache);
+      console.log(`[Developer API] Registered video ${videoId} in Firestore during parsing.`);
     } else {
       // update non-expiring metadata
-      await videoRef.update({
+      const curData = doc.data();
+      const updates = {
         rawUrl: url,
-        thumbnail: permanentThumbnailUrl,
         parsedAt: new Date()
-      });
+      };
+      if (!curData.thumbnail || curData.thumbnail.includes('/api/video/thumbnail/') || curData.thumbnail.includes('picsum.photos')) {
+        updates.thumbnail = finalThumbnailUrl;
+      }
+      await videoRef.update(updates);
+      console.log(`[Developer API] Updated video ${videoId} metadata in Firestore.`);
     }
 
     res.json({
@@ -148,7 +166,7 @@ router.get('/parse', checkApiKey, async (req, res) => {
         rawUrl: url,
         title: parsedData.title,
         size: parsedData.size,
-        thumbnail: buildThumbnailUrl(protocol, host, videoId),
+        thumbnail: finalThumbnailUrl,
         streamUrl: proxyStreamUrl,
         dlink: parsedData.dlink
       }
