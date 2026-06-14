@@ -367,6 +367,9 @@ router.post('/cookies', async (req, res) => {
       value: value.trim(),
       status: 'active',
       failCount: 0,
+      requestCount: 0,
+      successCount: 0,
+      unsuccessCount: 0,
       createdAt: new Date(),
       updatedAt: new Date()
     };
