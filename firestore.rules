@@ -1,0 +1,87 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Helper: checks if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Helper: checks if the requested doc belongs to the authenticated user (for reads/deletes/updates)
+    function isDocOwner() {
+      return isAuthenticated() && (resource == null || resource.data.uid == request.auth.uid);
+    }
+
+    // Helper: checks if the incoming doc payload belongs to the authenticated user (for creates/updates)
+    function isNewDocOwner() {
+      return isAuthenticated() && (request.resource == null || request.resource.data.uid == request.auth.uid);
+    }
+
+    // Helper: checks if the authenticated user has the admin role
+    function isAdmin() {
+      return isAuthenticated() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Collection: users
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.auth.uid == userId;
+      allow update: if (isAuthenticated() && request.auth.uid == userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // Collection: videos (public cache)
+    match /videos/{videoId} {
+      allow read: if true; // public search & play
+      allow create, update: if isAuthenticated(); // parsed records caching
+      allow delete: if isAdmin();
+    }
+
+    // Collection: favorites
+    match /favorites/{favId} {
+      allow read: if isDocOwner();
+      allow create: if isNewDocOwner();
+      allow update: if isDocOwner() && isNewDocOwner();
+      allow delete: if isDocOwner();
+    }
+
+    // Collection: playlists
+    match /playlists/{playlistId} {
+      allow read: if isDocOwner();
+      allow create: if isNewDocOwner();
+      allow update: if isDocOwner() && isNewDocOwner();
+      allow delete: if isDocOwner();
+    }
+
+    // Collection: history
+    match /history/{historyId} {
+      allow read: if isDocOwner();
+      allow create: if isNewDocOwner();
+      allow update: if isDocOwner() && isNewDocOwner();
+      allow delete: if isDocOwner();
+    }
+
+    // Collection: downloads
+    match /downloads/{downloadId} {
+      allow create: if true; // allow guests and users to register download tasks
+      allow read: if isAdmin() || isDocOwner();
+      allow update: if isAdmin() || (isDocOwner() && isNewDocOwner());
+      allow delete: if isAdmin();
+    }
+
+    // Collection: notifications
+    match /notifications/{notifId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Collection: supportTickets
+    match /supportTickets/{ticketId} {
+      allow create: if true; // anyone can submit contact forms
+      allow read: if isAdmin() || isDocOwner();
+      allow update, delete: if isAdmin();
+    }
+  }
+}
