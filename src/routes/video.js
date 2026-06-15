@@ -4,7 +4,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
-const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl } = require('../utils/terabox');
+const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl, encryptStreamToken } = require('../utils/terabox');
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
@@ -209,6 +209,17 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       }
     }
 
+    let downloadLink = "";
+    if (parsedData.dlink) {
+      const tokenPayload = JSON.stringify({ dlink: parsedData.dlink, ndus: activeCookie });
+      const token = encryptStreamToken(tokenPayload);
+      const cleanTitle = (parsedData.title || 'video.mp4')
+        .replace(/[^\w\s\-\.]/g, '')
+        .replace(/\s+/g, '-');
+      const fileName = encodeURIComponent(cleanTitle);
+      downloadLink = `${protocol}://${host}/api/video/stream?token=${encodeURIComponent(token)}&file_name=${fileName}&download=true`;
+    }
+
     res.json({
       status: 'success',
       data: {
@@ -221,7 +232,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         thumbnail: finalThumbnailUrl,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
-        dlink: parsedData.dlink
+        dlink: downloadLink
       }
     });
   } catch (error) {
@@ -678,18 +689,35 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
     const customCookie = req.headers['x-terabox-cookie'] || null;
     let freshDlink = "";
+    let activeCookie = "";
 
     try {
-      const { parsedData } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+      const { parsedData, activeCookie: resolvedCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
       freshDlink = parsedData.dlink;
+      activeCookie = resolvedCookie;
     } catch (err) {
       console.warn(`[Download API] Failed to resolve fresh dlink on-the-fly:`, err.message);
+    }
+
+    let downloadLink = "";
+    if (freshDlink) {
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      
+      const tokenPayload = JSON.stringify({ dlink: freshDlink, ndus: activeCookie });
+      const token = encryptStreamToken(tokenPayload);
+      const cleanTitle = (videoData.title || 'video.mp4')
+        .replace(/[^\w\s\-\.]/g, '')
+        .replace(/\s+/g, '-');
+      const fileName = encodeURIComponent(cleanTitle);
+      
+      downloadLink = `${protocol}://${host}/api/video/stream?token=${encodeURIComponent(token)}&file_name=${fileName}&download=true`;
     }
 
     res.json({
       status: 'success',
       message: 'Download registered.',
-      dlink: freshDlink
+      dlink: downloadLink
     });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
