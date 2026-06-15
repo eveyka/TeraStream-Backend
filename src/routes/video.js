@@ -191,7 +191,9 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         viewsCount: 0,
         downloadsCount: 0,
         likesCount: 0,
-        isFeatured: false
+        isFeatured: false,
+        isNew: true,
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
       };
       await videoRef.set(videoCache);
       console.log(`[Parse API] Registered video ${videoId} in Firestore during parsing.`);
@@ -485,6 +487,9 @@ router.post('/play', checkAuth(false), async (req, res) => {
     const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
     const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
 
+    let earnedCoin = false;
+    let newCoinCount = null;
+
     if (!videoDoc.exists) {
       // Create and save the video document in Firestore upon its very first play
       if (!rawUrl || !title) {
@@ -506,18 +511,53 @@ router.post('/play', checkAuth(false), async (req, res) => {
         viewsCount: 1,
         downloadsCount: 0,
         likesCount: 0,
-        isFeatured: false
+        isFeatured: false,
+        isNew: false
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
+
+      // Award coin to the authenticated user since the video is completely new to the DB
+      if (req.user && req.user.uid !== 'guest') {
+        const userRef = db.collection('users').doc(req.user.uid);
+        const userDoc = await userRef.get();
+        if (userDoc.exists) {
+          const currentCoins = userDoc.data().coins || 0;
+          newCoinCount = currentCoins + 1;
+          await userRef.update({ coins: newCoinCount });
+          earnedCoin = true;
+          console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}.`);
+        }
+      }
     } else {
       // Increment views count in video doc
-      const currentViews = videoDoc.data().viewsCount || 0;
+      const videoData = videoDoc.data();
+      const currentViews = videoData.viewsCount || 0;
       const updates = { viewsCount: currentViews + 1 };
       
-      const currentData = videoDoc.data();
-      if (thumbnail && (!currentData.thumbnail || currentData.thumbnail.includes('/api/video/thumbnail/') || currentData.thumbnail.includes('picsum.photos'))) {
+      if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
         updates.thumbnail = thumbnail;
+      }
+
+      // Check if it's eligible for a coin reward
+      if (videoData.isNew === true) {
+        updates.isNew = false; // Reset the flag so coins aren't earned again
+
+        if (req.user && req.user.uid !== 'guest') {
+          // If addedBy exists, only award if it matches the current user.
+          // If addedBy is null/missing (e.g. from guest), any registered user who plays it first gets it.
+          if (!videoData.addedBy || videoData.addedBy === req.user.uid) {
+            const userRef = db.collection('users').doc(req.user.uid);
+            const userDoc = await userRef.get();
+            if (userDoc.exists) {
+              const currentCoins = userDoc.data().coins || 0;
+              newCoinCount = currentCoins + 1;
+              await userRef.update({ coins: newCoinCount });
+              earnedCoin = true;
+              console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first watch of new video ${videoId}.`);
+            }
+          }
+        }
       }
       await videoRef.update(updates);
     }
@@ -546,7 +586,12 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }
     }
 
-    res.json({ status: 'success', message: 'Stream tracked successfully.' });
+    res.json({ 
+      status: 'success', 
+      message: 'Stream tracked successfully.',
+      earnedCoin,
+      coins: newCoinCount
+    });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
   }

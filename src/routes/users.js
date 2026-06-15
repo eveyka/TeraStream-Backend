@@ -340,5 +340,98 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
   }
 });
 
+// 8. POST /api/users/claim-premium
+// Claim free premium with coins
+router.post('/claim-premium', checkAuth(true), async (req, res) => {
+  const { claimType } = req.body;
+  const uid = req.user.uid;
+
+  if (req.user.role === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest profiles cannot claim rewards.' });
+  }
+
+  // Validate claimType and determine required coins and duration
+  let requiredCoins = 0;
+  let durationDays = 0;
+  let planName = '';
+
+  if (claimType === '1day') {
+    requiredCoins = 10;
+    durationDays = 1;
+    planName = '1 Day Free Premium';
+  } else if (claimType === '7days') {
+    requiredCoins = 50;
+    durationDays = 7;
+    planName = '7 Days Free Premium';
+  } else if (claimType === '30days') {
+    requiredCoins = 100;
+    durationDays = 30;
+    planName = '30 Days Free Premium';
+  } else {
+    return res.status(400).json({ status: 'error', message: 'Invalid claim type. Choose 1day, 7days, or 30days.' });
+  }
+
+  try {
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+    
+    if (!userDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'User profile not found.' });
+    }
+
+    const userData = userDoc.data();
+    const currentCoins = userData.coins || 0;
+
+    if (currentCoins < requiredCoins) {
+      return res.status(400).json({ 
+        status: 'error', 
+        message: `Insufficient coins. You need ${requiredCoins} coins to claim this reward, but you only have ${currentCoins}.` 
+      });
+    }
+
+    // Determine the base date from which to extend premium
+    let baseExpiry = new Date();
+    if (userData.role === 'premium' && userData.premiumPlan && userData.premiumPlan.expiresAt) {
+      const exp = userData.premiumPlan.expiresAt;
+      const expDate = exp._seconds ? new Date(exp._seconds * 1000) : new Date(exp);
+      if (expDate > baseExpiry) {
+        baseExpiry = expDate;
+      }
+    }
+
+    // Add days to base date
+    const expiresAt = new Date(baseExpiry);
+    expiresAt.setDate(expiresAt.getDate() + durationDays);
+
+    const premiumPlan = {
+      planId: `claimed_${claimType}`,
+      planName: planName,
+      status: 'active',
+      pricePaid: 0,
+      expiresAt: expiresAt,
+      claimedAt: new Date()
+    };
+
+    // Deduct coins and update premium state
+    const newCoins = currentCoins - requiredCoins;
+    await userRef.update({
+      role: 'premium',
+      coins: newCoins,
+      premiumPlan: premiumPlan
+    });
+
+    const updatedDoc = await userRef.get();
+
+    res.json({
+      status: 'success',
+      message: `Successfully claimed ${planName}!`,
+      data: updatedDoc.data()
+    });
+  } catch (error) {
+    console.error('[Users API] Premium claim error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to claim premium reward.' });
+  }
+});
+
 module.exports = router;
 
