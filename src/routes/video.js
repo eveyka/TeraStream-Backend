@@ -174,41 +174,6 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       }
     }
 
-    // Immediately cache/register video details in Firestore during parse step
-    const videoRef = db.collection('videos').doc(videoId);
-    const videoDoc = await videoRef.get();
-    
-    if (!videoDoc.exists) {
-      const videoCache = {
-        id: videoId,
-        shortUrl: parsedData.shortUrl || "",
-        rawUrl: url,
-        fs_id: parsedData.fs_id || "",
-        title: parsedData.title,
-        size: parsedData.size || "",
-        thumbnail: finalThumbnailUrl,
-        parsedAt: new Date(),
-        viewsCount: 0,
-        downloadsCount: 0,
-        likesCount: 0,
-        isFeatured: false,
-        isNew: true,
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
-      };
-      await videoRef.set(videoCache);
-      console.log(`[Parse API] Registered video ${videoId} in Firestore during parsing.`);
-    } else {
-      // If it exists, update the thumbnail field if it is missing or generic
-      const curData = videoDoc.data();
-      if (!curData.thumbnail || curData.thumbnail.includes('/api/video/thumbnail/') || curData.thumbnail.includes('picsum.photos')) {
-        await videoRef.update({
-          thumbnail: finalThumbnailUrl,
-          parsedAt: new Date()
-        });
-        console.log(`[Parse API] Updated thumbnail for video ${videoId} to R2 URL in Firestore.`);
-      }
-    }
-
     let downloadLink = "";
     if (parsedData.dlink) {
       const tokenPayload = JSON.stringify({ dlink: parsedData.dlink, ndus: activeCookie });
@@ -523,7 +488,8 @@ router.post('/play', checkAuth(false), async (req, res) => {
         downloadsCount: 0,
         likesCount: 0,
         isFeatured: false,
-        isNew: false
+        isNew: false,
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);

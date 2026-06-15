@@ -19,10 +19,39 @@ router.post('/add', checkAuth(true), async (req, res) => {
   }
 
   try {
-    // Check if video exists in cache
-    const videoDoc = await db.collection('videos').doc(videoId).get();
+    // Check if video exists in cache, register it if metadata is provided
+    const videoRef = db.collection('videos').doc(videoId);
+    let videoDoc = await videoRef.get();
+    
     if (!videoDoc.exists) {
-      return res.status(404).json({ status: 'error', message: 'Video cache record not found.' });
+      const { title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
+      if (!rawUrl || !title) {
+        return res.status(404).json({ status: 'error', message: 'Video cache record not found.' });
+      }
+
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+      const permanentThumbnailUrl = thumbnail || `${protocol}://${host}/api/video/thumbnail/${videoId}`;
+
+      const videoCache = {
+        id: videoId,
+        shortUrl: shortUrl || "",
+        rawUrl: rawUrl,
+        fs_id: fs_id || "",
+        title: title,
+        size: size || "",
+        thumbnail: permanentThumbnailUrl,
+        parsedAt: new Date(),
+        viewsCount: 0,
+        downloadsCount: 0,
+        likesCount: 0,
+        isFeatured: false,
+        isNew: true,
+        addedBy: uid
+      };
+      await videoRef.set(videoCache);
+      console.log(`[Favorites API] Registered video ${videoId} in Firestore during bookmarking.`);
+      videoDoc = await videoRef.get();
     }
 
     const favId = `${uid}_${videoId}`;
