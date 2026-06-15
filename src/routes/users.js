@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const axios = require('axios');
+const crypto = require('crypto');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 
@@ -111,6 +113,229 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
     });
   } catch (error) {
     console.error('[Users API] Premium upgrade error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to complete premium upgrade.' });
+  }
+});
+
+// Default plans array for database initialization
+const DEFAULT_PLANS = [
+  {
+    id: 'weekly',
+    name: '7 Days Premium',
+    badge: 'Best for Trial',
+    origPrice: 149,
+    price: 49,
+    features: [
+      'Early access To TeraBox Viral Products',
+      '1 Million+ Viral Content',
+      'Ad-Free Experience',
+      'HD Quality Playback',
+      'Fast Download Speeds',
+      'Bookmark Videos (100 Max)'
+    ],
+    popular: false,
+    color: 'border-[#2d3139] bg-[#16181d]/80',
+    btnColor: 'bg-[#7c3aed] hover:bg-[#6d28d9] text-white',
+    btnText: 'Pay with UPI'
+  },
+  {
+    id: 'pro',
+    name: '30 Days Premium',
+    badge: 'Most Popular',
+    origPrice: 249,
+    price: 99,
+    features: [
+      'Everything In Weekly Plan',
+      'Early Access To Exclusive Viral Contents',
+      '1 Million+ Viral Content',
+      'Ad-Free Experience',
+      'Unlimited Bookmarks',
+      'Early Access To New Features'
+    ],
+    popular: true,
+    color: 'border-[#fbbf24] bg-[#1a150b]/90 ring-1 ring-[#fbbf24]/50 shadow-xl shadow-amber-500/5',
+    btnColor: 'bg-[#f97316] hover:bg-[#ea580c] text-white font-extrabold',
+    btnText: 'Pay with UPI'
+  },
+  {
+    id: 'lifetime',
+    name: 'Lifetime Premium',
+    badge: 'Best Value',
+    origPrice: 999,
+    price: 299,
+    features: [
+      'Everything in Monthly Plan',
+      'Early Access To Exclusive Viral Contents',
+      'Lifetime + Viral Content'
+    ],
+    popular: false,
+    color: 'border-[#ec4899]/50 bg-[#1e131d]/80 ring-1 ring-[#ec4899]/30',
+    btnColor: 'bg-[#ec4899] hover:bg-[#db2777] text-white',
+    btnText: 'Pay with UPI',
+    hasSecondaryBtn: true,
+    secBtnColor: 'bg-[#2563eb] hover:bg-[#1d4ed8] text-white',
+    secBtnText: 'Pay with PayPal ($5 USD)'
+  }
+];
+
+// 5. GET /api/users/plans
+// Fetch current premium pricing plans
+router.get('/plans', checkAuth(false), async (req, res) => {
+  try {
+    const plansRef = db.collection('plans');
+    const snapshot = await plansRef.get();
+    
+    if (snapshot.empty) {
+      // Seed default plans into DB
+      const batchPromises = DEFAULT_PLANS.map(async (plan) => {
+        await plansRef.doc(plan.id).set(plan);
+      });
+      await Promise.all(batchPromises);
+      
+      return res.json({
+        status: 'success',
+        data: DEFAULT_PLANS
+      });
+    }
+    
+    const plans = [];
+    snapshot.forEach(doc => {
+      plans.push(doc.data());
+    });
+    
+    // Sort plans: weekly, pro, lifetime
+    const orderMap = { weekly: 1, pro: 2, lifetime: 3 };
+    plans.sort((a, b) => (orderMap[a.id] || 99) - (orderMap[b.id] || 99));
+
+    res.json({
+      status: 'success',
+      data: plans
+    });
+  } catch (error) {
+    console.error('[Users API] Fetch plans error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to retrieve plans config.' });
+  }
+});
+
+// 6. POST /api/users/create-order
+// Create a real Razorpay Order based on selected plan
+router.post('/create-order', checkAuth(true), async (req, res) => {
+  const { planId } = req.body;
+  if (!planId) {
+    return res.status(400).json({ status: 'error', message: 'planId is required.' });
+  }
+
+  try {
+    // Fetch plan details from plans database
+    const planDoc = await db.collection('plans').doc(planId).get();
+    if (!planDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Selected plan not found.' });
+    }
+    const plan = planDoc.data();
+
+    // Verify key configuration
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
+    }
+
+    const amountInPaise = Math.round(plan.price * 100);
+    const authHeader = 'Basic ' + Buffer.from(process.env.RAZORPAY_KEY_ID + ':' + process.env.RAZORPAY_KEY_SECRET).toString('base64');
+
+    const orderRes = await axios.post('https://api.razorpay.com/v1/orders', {
+      amount: amountInPaise,
+      currency: 'INR',
+      receipt: `rcpt_${planId}_${Date.now()}`
+    }, {
+      headers: {
+        'Authorization': authHeader,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    res.json({
+      status: 'success',
+      data: {
+        orderId: orderRes.data.id,
+        amount: orderRes.data.amount,
+        keyId: process.env.RAZORPAY_KEY_ID,
+        currency: 'INR'
+      }
+    });
+  } catch (error) {
+    console.error('[Payments API] Razorpay order creation error:', error.response?.data || error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to initialize payment gateway order.' });
+  }
+});
+
+// 7. POST /api/users/verify-payment
+// Verify Razorpay signature and activate premium plan
+router.post('/verify-payment', checkAuth(true), async (req, res) => {
+  const { planId, orderId, paymentId, signature } = req.body;
+  const uid = req.user.uid;
+
+  if (!planId || !orderId || !paymentId || !signature) {
+    return res.status(400).json({ status: 'error', message: 'Missing payment verification parameters.' });
+  }
+
+  try {
+    // Fetch plan details from plans database
+    const planDoc = await db.collection('plans').doc(planId).get();
+    if (!planDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Selected plan not found.' });
+    }
+    const plan = planDoc.data();
+
+    // Verify key configuration
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
+    }
+
+    // Verify Razorpay signature
+    const expectedSignature = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(orderId + "|" + paymentId)
+      .digest('hex');
+
+    if (expectedSignature !== signature) {
+      return res.status(400).json({ status: 'error', message: 'Payment verification failed: invalid signature.' });
+    }
+
+    // Calculation of expiration date
+    let durationDays = 30; // default to 30 days
+    if (planId === 'weekly') durationDays = 7;
+    else if (planId === 'lifetime') durationDays = 36500; // 100 years
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + durationDays);
+
+    const userRef = db.collection('users').doc(uid);
+    const premiumPlan = {
+      planId: planId,
+      planName: plan.name,
+      status: 'active',
+      pricePaid: plan.price,
+      expiresAt: expiresAt,
+      orderId: orderId,
+      paymentId: paymentId,
+      verifiedAt: new Date()
+    };
+
+    // Update user's role to premium and store plan details
+    await userRef.update({
+      role: 'premium',
+      premiumPlan: premiumPlan
+    });
+
+    // Fetch updated profile
+    const updatedDoc = await userRef.get();
+    
+    res.json({
+      status: 'success',
+      message: 'Payment verified and upgraded to Premium successfully!',
+      data: updatedDoc.data()
+    });
+  } catch (error) {
+    console.error('[Payments API] Razorpay payment verification error:', error.message);
     res.status(500).json({ status: 'error', message: 'Failed to complete premium upgrade.' });
   }
 });

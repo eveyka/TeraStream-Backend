@@ -477,6 +477,50 @@ router.delete('/cookies/:id', async (req, res) => {
   }
 });
 
+// 13. PUT /api/admin/plans/:id
+// Update premium pricing plans
+router.put('/plans/:id', async (req, res) => {
+  const { id } = req.params;
+  const { price, origPrice } = req.body;
+
+  if (price === undefined || origPrice === undefined) {
+    return res.status(400).json({ status: 'error', message: 'price and origPrice are required.' });
+  }
+
+  const parsedPrice = parseFloat(price);
+  const parsedOrigPrice = parseFloat(origPrice);
+
+  if (isNaN(parsedPrice) || parsedPrice <= 0) {
+    return res.status(400).json({ status: 'error', message: 'Price must be a valid positive number.' });
+  }
+  if (isNaN(parsedOrigPrice) || parsedOrigPrice < parsedPrice) {
+    return res.status(400).json({ status: 'error', message: 'Original price must be greater than or equal to the actual price.' });
+  }
+
+  try {
+    const planRef = db.collection('plans').doc(id);
+    const doc = await planRef.get();
+
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Plan not found.' });
+    }
+
+    await planRef.update({
+      price: parsedPrice,
+      origPrice: parsedOrigPrice,
+      updatedAt: new Date()
+    });
+
+    res.json({
+      status: 'success',
+      message: 'Plan price updated successfully.'
+    });
+  } catch (error) {
+    console.error('[Admin API] Plan update error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // Export both the router and the cookie getters/helpers
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
