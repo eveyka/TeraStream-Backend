@@ -2,6 +2,9 @@ const express = require('express');
 const router = express.Router();
 const os = require('os');
 const crypto = require('crypto');
+const multer = require('multer');
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }); // 5MB limit
+const { uploadToR2, getR2PublicUrl } = require('../utils/r2');
 const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
@@ -517,6 +520,133 @@ router.put('/plans/:id', async (req, res) => {
     });
   } catch (error) {
     console.error('[Admin API] Plan update error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 14. GET /api/admin/reports
+// Fetch all reported videos and details
+router.get('/reports', async (req, res) => {
+  try {
+    const snapshot = await db.collection('reports').get();
+    const reports = [];
+    snapshot.forEach(doc => {
+      reports.push(doc.data());
+    });
+    // Sort by createdAt descending
+    reports.sort((a, b) => {
+      const tA = a.createdAt?._seconds || new Date(a.createdAt).getTime();
+      const tB = b.createdAt?._seconds || new Date(b.createdAt).getTime();
+      return tB - tA;
+    });
+    res.json({ status: 'success', data: reports });
+  } catch (error) {
+    console.error('[Admin API] Reports fetch error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 15. POST /api/admin/reports/resolve
+// Action: 'public' (mark video as public again) or 'delete' (permanently delete video)
+router.post('/reports/resolve', async (req, res) => {
+  const { reportId, action } = req.body;
+  if (!reportId || !action) {
+    return res.status(400).json({ status: 'error', message: 'reportId and action are required.' });
+  }
+
+  try {
+    const reportRef = db.collection('reports').doc(reportId);
+    const reportDoc = await reportRef.get();
+    if (!reportDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Report not found.' });
+    }
+
+    const { videoId } = reportDoc.data();
+
+    if (action === 'public') {
+      // Restore video status to public (or delete the status field)
+      const videoRef = db.collection('videos').doc(videoId);
+      const videoDoc = await videoRef.get();
+      if (videoDoc.exists) {
+        await videoRef.update({ status: 'public' });
+      }
+      await reportRef.update({ status: 'resolved', resolvedAt: new Date() });
+      res.json({ status: 'success', message: 'Video status restored to public view.' });
+    } else if (action === 'delete') {
+      // Delete video document from collection
+      await db.collection('videos').doc(videoId).delete();
+      await reportRef.update({ status: 'deleted', resolvedAt: new Date() });
+      res.json({ status: 'success', message: 'Video permanently deleted from the database.' });
+    } else {
+      res.status(400).json({ status: 'error', message: 'Invalid action. Must be public or delete.' });
+    }
+  } catch (error) {
+    console.error('[Admin API] Resolve report error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 16. DELETE /api/admin/video/:id
+// Delete video cache from Firestore completely
+router.delete('/video/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Video not found.' });
+    }
+    await videoRef.delete();
+    res.json({ status: 'success', message: 'Video cached record deleted successfully.' });
+  } catch (error) {
+    console.error('[Admin API] Delete video error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 17. PUT /api/admin/video/:id
+// Edit video title and/or upload thumbnail to Cloudflare R2
+router.put('/video/:id', upload.single('thumbnail'), async (req, res) => {
+  const { id } = req.params;
+  const { title } = req.body;
+
+  try {
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Video not found.' });
+    }
+
+    const updates = {};
+    if (title && title.trim()) {
+      updates.title = title.trim();
+    }
+
+    if (req.file) {
+      // Upload thumbnail to R2
+      const r2Key = `thumbnails/${id}_${Date.now()}.jpg`;
+      console.log(`[Admin API] Uploading thumbnail to R2: ${r2Key}`);
+      
+      const success = await uploadToR2(r2Key, req.file.buffer, req.file.mimetype || 'image/jpeg');
+      if (success) {
+        updates.thumbnail = getR2PublicUrl(r2Key);
+        console.log(`[Admin API] Thumbnail uploaded successfully to R2. URL: ${updates.thumbnail}`);
+      } else {
+        return res.status(500).json({ status: 'error', message: 'Failed to upload image to R2 storage.' });
+      }
+    }
+
+    if (Object.keys(updates).length > 0) {
+      await videoRef.update(updates);
+    }
+
+    res.json({
+      status: 'success',
+      message: 'Video updated successfully.',
+      data: updates
+    });
+  } catch (error) {
+    console.error('[Admin API] Edit video error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });

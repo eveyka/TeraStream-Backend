@@ -754,6 +754,18 @@ router.get('/details', checkAuth(false), async (req, res) => {
     }
 
     const videoData = doc.data();
+    
+    // Check if the video is hidden/reported
+    if (videoData.status === 'hidden') {
+      const isAdmin = req.user && req.user.role === 'admin';
+      if (!isAdmin) {
+        return res.status(403).json({ 
+          status: 'error', 
+          message: 'This video has been reported and is currently under moderator review.' 
+        });
+      }
+    }
+
     const host = req.get('host');
     const protocol = getProtocol(req);
 
@@ -804,6 +816,49 @@ router.get('/details', checkAuth(false), async (req, res) => {
   }
 });
 
+// 5b. POST /api/video/report
+// File a report for a video and instantly hide it from public view
+router.post('/report', checkAuth(false), async (req, res) => {
+  const { videoId, reason } = req.body;
+  if (!videoId) {
+    return res.status(400).json({ status: 'error', message: 'videoId is required.' });
+  }
+
+  try {
+    const videoRef = db.collection('videos').doc(videoId);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Video not found.' });
+    }
+
+    // Instantly update status of the video to hidden
+    await videoRef.update({ status: 'hidden' });
+
+    // Save report document
+    const reportId = `rep_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const reportData = {
+      id: reportId,
+      videoId,
+      videoTitle: videoDoc.data().title || "Untitled Video",
+      reason: reason || "No reason specified",
+      reportedBy: req.user ? req.user.uid : 'guest',
+      createdAt: new Date(),
+      status: 'pending'
+    };
+
+    await db.collection('reports').doc(reportId).set(reportData);
+
+    res.json({
+      status: 'success',
+      message: 'Video has been successfully reported and hidden from public view.',
+      data: reportData
+    });
+  } catch (error) {
+    console.error('[Video API] Report submission error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 6. GET /api/video/search
 // Search public cached videos
 router.get('/search', checkAuth(false), async (req, res) => {
@@ -821,8 +876,8 @@ router.get('/search', checkAuth(false), async (req, res) => {
       list = list.filter(v => (v.title || '').toLowerCase().includes(q));
     }
 
-    // Only return videos that have been played at least once
-    list = list.filter(v => (v.viewsCount || 0) > 0);
+    // Only return videos that have been played at least once and are not hidden
+    list = list.filter(v => (v.viewsCount || 0) > 0 && v.status !== 'hidden');
 
     // sort ordering
     if (order === 'viewsCount') {
