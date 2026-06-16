@@ -351,7 +351,8 @@ router.get('/stream', async (req, res) => {
     'Referer': 'https://www.terabox.com/',
   };
 
-  if (ndus) {
+  const isCDN = !dlink.includes("/share/") && !dlink.includes("/api/");
+  if (ndus && !isCDN) {
     headers['Cookie'] = `ndus=${ndus}; lang=en;`;
   }
   if (clientRange) {

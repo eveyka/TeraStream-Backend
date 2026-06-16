@@ -515,7 +515,8 @@ export default {
       const teraH = new Headers();
       teraH.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
       teraH.set("Referer",    "https://www.terabox.com/");
-      if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+      const isCDN = !dlink.includes("/share/") && !dlink.includes("/api/");
+      if (ndus && !isCDN) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
 
       const clientRange = request.headers.get("Range");
 
