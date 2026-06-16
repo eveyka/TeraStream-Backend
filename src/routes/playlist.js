@@ -185,7 +185,7 @@ router.get('/:id', checkAuth(true), async (req, res) => {
     if (playlist.videoIds && playlist.videoIds.length > 0) {
       for (const videoId of playlist.videoIds) {
         const videoDoc = await db.collection('videos').doc(videoId).get();
-        if (videoDoc.exists) {
+        if (videoDoc.exists && videoDoc.data().status !== 'hidden') {
           const vData = videoDoc.data();
           const host = req.get('host');
           const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';

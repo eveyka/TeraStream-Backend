@@ -25,7 +25,7 @@ router.get('/', checkAuth(true), async (req, res) => {
       const histData = doc.data();
       if (!histData.videoId) return null;
       const videoDoc = await db.collection('videos').doc(histData.videoId).get();
-      if (videoDoc.exists) {
+      if (videoDoc.exists && videoDoc.data().status !== 'hidden') {
         const vData = videoDoc.data();
         const host = req.get('host');
         const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
