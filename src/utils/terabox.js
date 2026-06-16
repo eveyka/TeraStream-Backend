@@ -501,8 +501,7 @@ function decryptStreamToken(token) {
  * Builds a secure streaming proxy URL.
  */
 function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
-  const isCDN = !dlink.includes("/share/") && !dlink.includes("/api/");
-  const tokenPayload = JSON.stringify({ dlink, ndus: isCDN ? "" : ndus });
+  const tokenPayload = JSON.stringify({ dlink, ndus });
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
     .replace(/[^\w\s\-\.]/g, '') // remove special chars

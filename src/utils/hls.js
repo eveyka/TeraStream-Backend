@@ -96,7 +96,7 @@ async function fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol,
     const trimmed = line.trim();
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       // Create secure encrypted stream proxy token for the segment
-      const tokenPayload = JSON.stringify({ dlink: trimmed, ndus: "" });
+      const tokenPayload = JSON.stringify({ dlink: trimmed, ndus: activeNdus });
       const token = encryptStreamToken(tokenPayload);
       return `${streamBaseUrl}?token=${encodeURIComponent(token)}&file_name=segment.ts`;
     }

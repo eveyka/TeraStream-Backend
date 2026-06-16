@@ -16,7 +16,7 @@
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 1.5 * 1024 * 1024;    // 1.5 MB — smaller first chunk for hyper speed playback start
-const MIN_TURBO_BYTES   = 2 * 1024 * 1024;      // Files > 2 MB use turbo
+const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 28800;                 // 8 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
@@ -515,8 +515,7 @@ export default {
       const teraH = new Headers();
       teraH.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
       teraH.set("Referer",    "https://www.terabox.com/");
-      const isCDN = !dlink.includes("/share/") && !dlink.includes("/api/");
-      if (ndus && !isCDN) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+      if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
 
       const clientRange = request.headers.get("Range");
 
