@@ -937,7 +937,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
     list = list.map(v => ({
       ...v,
       thumbnail: v.thumbnail || buildThumbnailUrl(protocol, host, v.id),
-      streamUrl: buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title)
+      streamUrl: v.dlink ? buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title) : ""
     }));
 
     res.json({ status: 'success', data: list });
