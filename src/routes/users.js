@@ -87,8 +87,27 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
   try {
     const userRef = db.collection('users').doc(uid);
     
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 30); // 30 days validity
+    // Determine duration based on plan name
+    let durationDays = 30; // default to 30 days
+    if (planName && (planName.toLowerCase().includes('weekly') || planName.toLowerCase().includes('7 days'))) {
+      durationDays = 7;
+    } else if (planName && planName.toLowerCase().includes('lifetime')) {
+      durationDays = 36500; // 100 years
+    }
+
+    let baseDate = new Date();
+    if (req.user && req.user.role === 'premium' && req.user.premiumPlan && req.user.premiumPlan.expiresAt) {
+      const currentExpiry = req.user.premiumPlan.expiresAt._seconds 
+        ? new Date(req.user.premiumPlan.expiresAt._seconds * 1000) 
+        : new Date(req.user.premiumPlan.expiresAt);
+      
+      if (!isNaN(currentExpiry.getTime()) && currentExpiry > baseDate) {
+        baseDate = currentExpiry;
+      }
+    }
+
+    const expiresAt = new Date(baseDate);
+    expiresAt.setDate(expiresAt.getDate() + durationDays);
 
     const premiumPlan = {
       planName: planName || 'Pro Plan',
@@ -108,11 +127,11 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
     
     res.json({
       status: 'success',
-      message: 'Successfully upgraded to Premium!',
+      message: 'Successfully upgraded/extended Premium!',
       data: updatedDoc.data()
     });
   } catch (error) {
-    console.error('[Users API] Premium upgrade error:', error.message);
+    console.error('[Users API] Premium upgrade/extend error:', error.message);
     res.status(500).json({ status: 'error', message: 'Failed to complete premium upgrade.' });
   }
 });
@@ -302,7 +321,18 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
     if (planId === 'weekly') durationDays = 7;
     else if (planId === 'lifetime') durationDays = 36500; // 100 years
 
-    const expiresAt = new Date();
+    let baseDate = new Date();
+    if (req.user && req.user.role === 'premium' && req.user.premiumPlan && req.user.premiumPlan.expiresAt) {
+      const currentExpiry = req.user.premiumPlan.expiresAt._seconds 
+        ? new Date(req.user.premiumPlan.expiresAt._seconds * 1000) 
+        : new Date(req.user.premiumPlan.expiresAt);
+      
+      if (!isNaN(currentExpiry.getTime()) && currentExpiry > baseDate) {
+        baseDate = currentExpiry;
+      }
+    }
+
+    const expiresAt = new Date(baseDate);
     expiresAt.setDate(expiresAt.getDate() + durationDays);
 
     const userRef = db.collection('users').doc(uid);
