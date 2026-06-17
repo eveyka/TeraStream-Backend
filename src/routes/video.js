@@ -932,6 +932,28 @@ router.get('/search', checkAuth(false), async (req, res) => {
     res.json({ status: 'success', data: list });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
+// 4d. GET /api/video/resolve-internal
+// Private internal resolver for Cloudflare Worker to resolve raw TeraBox URLs on-the-fly
+router.get('/resolve-internal', async (req, res) => {
+  const { url, secret } = req.query;
+  const secretKey = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
+  
+  if (secret !== secretKey) {
+    return res.status(401).json({ status: 'error', message: 'Unauthorized' });
+  }
+  if (!url) {
+    return res.status(400).json({ status: 'error', message: 'url is required' });
+  }
+
+  try {
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, null);
+    res.json({
+      status: 'success',
+      dlink: parsedData.dlink,
+      activeCookie: activeCookie
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', message: err.message });
   }
 });
 

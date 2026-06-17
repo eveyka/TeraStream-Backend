@@ -546,28 +546,47 @@ export default {
           const cacheKey = new Request(cacheKeyStr);
           const cache = caches.default;
           let cachedDlink = null;
+          let cachedCookie = null;
           try {
             const cachedResponse = await cache.match(cacheKey);
             if (cachedResponse) {
-              cachedDlink = await cachedResponse.text();
-              console.log("[Worker Cache] Resolved link Cache HIT:", cachedDlink);
+              const cachedData = await cachedResponse.json();
+              cachedDlink = cachedData.dlink;
+              cachedCookie = cachedData.activeCookie;
+              console.log("[Worker Cache] Resolved link Cache HIT");
             }
           } catch (_) {}
 
           if (cachedDlink) {
             dlink = cachedDlink;
+            if (cachedCookie) {
+              ndus = cachedCookie;
+            }
           } else {
-            const result = await resolveShareLink(shorturl, ndus);
-            if (result && !result.error && result.dlink) {
-              dlink = result.dlink;
+            // Call Vercel backend to resolve on-the-fly using Vercel's cookie rotation pool
+            const backendHost = "https://tera-stream-backend.vercel.app";
+            const resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
+            
+            const resolveRes = await fetch(resolveApiUrl);
+            const resolveData = await resolveRes.json();
+            
+            if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
+              dlink = resolveData.dlink;
+              const resolvedCookie = resolveData.activeCookie;
+              if (resolvedCookie) {
+                ndus = resolvedCookie;
+              }
               try {
-                await cache.put(cacheKey, new Response(dlink, {
-                  headers: { "Cache-Control": "public, max-age=7200" } // 2 hours
+                await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: resolvedCookie }), {
+                  headers: { 
+                    "Content-Type": "application/json",
+                    "Cache-Control": "public, max-age=7200" 
+                  }
                 }));
-                console.log("[Worker Cache] Cached resolved link.");
+                console.log("[Worker Cache] Cached resolved link and cookie.");
               } catch (_) {}
             } else {
-              throw new Error(result.errmsg || "failed to resolve share link");
+              throw new Error(resolveData.message || "Failed to resolve raw URL via backend");
             }
           }
         }
