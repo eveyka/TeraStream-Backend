@@ -932,6 +932,9 @@ router.get('/search', checkAuth(false), async (req, res) => {
     res.json({ status: 'success', data: list });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 4d. GET /api/video/resolve-internal
 // Private internal resolver for Cloudflare Worker to resolve raw TeraBox URLs on-the-fly
 router.get('/resolve-internal', async (req, res) => {

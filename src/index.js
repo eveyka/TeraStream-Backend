@@ -25,11 +25,16 @@ app.set('trust proxy', true);
 // MORGAN LOGGER
 app.use(morgan('dev'));
 
-// CORS SETUP (Allow requests from any host for dev flexibility)
+// CORS SETUP (Allow requests from any origin dynamically to support credentials and range requests)
 app.use(cors({
-  origin: '*',
+  origin: (origin, callback) => {
+    // Dynamically echo the origin back to support credentials: true
+    callback(null, true);
+  },
+  credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Range', 'range', 'Authorization', 'X-Terabox-Cookie']
+  allowedHeaders: ['Content-Type', 'Range', 'range', 'Authorization', 'X-Terabox-Cookie', 'x-terabox-cookie'],
+  exposedHeaders: ['Content-Range', 'Range', 'range', 'Accept-Ranges', 'Content-Length']
 }));
 
 // HELMET SECURITY
