@@ -511,7 +511,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
           newCoinCount = currentCoins + 1;
           await userRef.update({ coins: newCoinCount });
           earnedCoin = true;
-          console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}.`);
+          console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}. New balance: ${newCoinCount} coins.`);
         }
       }
     } else {
