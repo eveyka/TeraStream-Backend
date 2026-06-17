@@ -39,6 +39,19 @@ function getVideoId(fs_id, shortUrl) {
   return crypto.createHash('md5').update(uniqueKey).digest('hex');
 }
 
+/**
+ * Robust date/timestamp parser to get milliseconds since epoch.
+ * Handles Firestore Timestamp objects, JS Date objects, and ISO date strings.
+ */
+function getParsedAtMs(parsedAt) {
+  if (!parsedAt) return 0;
+  if (typeof parsedAt.toDate === 'function') return parsedAt.toDate().getTime();
+  if (parsedAt._seconds) return parsedAt._seconds * 1000;
+  if (parsedAt instanceof Date) return parsedAt.getTime();
+  const parsed = new Date(parsedAt);
+  return isNaN(parsed.getTime()) ? 0 : parsed.getTime();
+}
+
 // Helper to get request protocol, respecting proxy forwarding headers
 function getProtocol(req) {
   return req.headers['x-forwarded-proto'] || req.protocol || 'https';
@@ -925,47 +938,93 @@ router.get('/search', checkAuth(false), async (req, res) => {
 
       if (order === 'viewsCount') {
         list.sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
+      } else if (order === 'trending') {
+        const now = Date.now();
+        list.forEach(v => {
+          const ageHours = (now - getParsedAtMs(v.parsedAt)) / (3600 * 1000);
+          v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
+        });
+        list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
       } else {
         list.sort((a, b) => {
-          const tA = a.parsedAt?._seconds || new Date(a.parsedAt).getTime();
-          const tB = b.parsedAt?._seconds || new Date(b.parsedAt).getTime();
+          const tA = getParsedAtMs(a.parsedAt);
+          const tB = getParsedAtMs(b.parsedAt);
           return tB - tA;
         });
       }
 
       list = list.slice(0, limitVal);
     } else {
-      // Efficient cursor pagination
-      let queryRef = db.collection('videos');
+      if (order === 'trending') {
+        // Query the last 200 videos to compute trending scores on recent uploads/adds
+        const snapshot = await db.collection('videos')
+          .orderBy('parsedAt', 'desc')
+          .limit(200)
+          .get();
 
-      if (order === 'viewsCount') {
-        queryRef = queryRef.orderBy('viewsCount', 'desc');
-      } else {
-        queryRef = queryRef.orderBy('parsedAt', 'desc');
-      }
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
 
-      if (lastKey) {
-        const lastDoc = await db.collection('videos').doc(lastKey).get();
-        if (lastDoc.exists) {
-          queryRef = queryRef.startAfter(lastDoc);
+        // Filter hidden
+        list = list.filter(v => v.status !== 'hidden');
+
+        // Compute trending scores
+        const now = Date.now();
+        list.forEach(v => {
+          const ageHours = (now - getParsedAtMs(v.parsedAt)) / (3600 * 1000);
+          v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
+        });
+
+        // Sort by trendingScore descending
+        list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
+
+        // Paginate in-memory using lastKey (document id)
+        let startIndex = 0;
+        if (lastKey) {
+          const idx = list.findIndex(v => v.id === lastKey);
+          if (idx !== -1) {
+            startIndex = idx + 1;
+          }
         }
-      }
+        const paginatedList = list.slice(startIndex, startIndex + limitVal);
+        if (startIndex + limitVal < list.length) {
+          nextLastKey = paginatedList[paginatedList.length - 1].id;
+        }
+        list = paginatedList;
+      } else {
+        // Efficient cursor pagination
+        let queryRef = db.collection('videos');
 
-      // Fetch a bit extra in case some are hidden
-      const fetchLimit = limitVal + 5;
-      queryRef = queryRef.limit(fetchLimit);
+        if (order === 'viewsCount') {
+          queryRef = queryRef.orderBy('viewsCount', 'desc');
+        } else {
+          queryRef = queryRef.orderBy('parsedAt', 'desc');
+        }
 
-      const snapshot = await queryRef.get();
-      snapshot.forEach(doc => {
-        list.push(doc.data());
-      });
+        if (lastKey) {
+          const lastDoc = await db.collection('videos').doc(lastKey).get();
+          if (lastDoc.exists) {
+            queryRef = queryRef.startAfter(lastDoc);
+          }
+        }
 
-      // Filter hidden ones
-      list = list.filter(v => v.status !== 'hidden');
-      list = list.slice(0, limitVal);
+        // Fetch a bit extra in case some are hidden
+        const fetchLimit = limitVal + 5;
+        queryRef = queryRef.limit(fetchLimit);
 
-      if (list.length >= limitVal) {
-        nextLastKey = list[list.length - 1].id;
+        const snapshot = await queryRef.get();
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
+
+        // Filter hidden ones
+        list = list.filter(v => v.status !== 'hidden');
+        list = list.slice(0, limitVal);
+
+        if (list.length >= limitVal) {
+          nextLastKey = list[list.length - 1].id;
+        }
       }
     }
 
