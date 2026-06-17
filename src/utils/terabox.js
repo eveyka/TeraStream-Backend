@@ -354,9 +354,22 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
 
   const shareidVal = upstream.shareid || upstream.share_id || "";
   const ukVal2 = upstream.uk || "";
-  const timeVal = upstream.server_time || "";
+  let timeVal = upstream.server_time || "";
 
-  console.log(`[Parser] Successfully parsed using legacy proxy fallback.`);
+  // Extract sign and dstime/timestamp from file.dlink if available
+  let signVal = "";
+  if (file.dlink) {
+    try {
+      const u = new URL(file.dlink);
+      signVal = u.searchParams.get("sign") || "";
+      const dstime = u.searchParams.get("dstime");
+      if (dstime) {
+        timeVal = dstime;
+      }
+    } catch (_) {}
+  }
+
+  console.log(`[Parser] Successfully parsed using legacy proxy fallback. Extracted sign: ${signVal ? 'YES' : 'NO'}`);
   return {
     title: file.server_filename || "Unknown Video.mp4",
     size: sizeText,
@@ -368,7 +381,7 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
     logid: "",
     shareid: String(shareidVal),
     uk: String(ukVal2),
-    sign: "",
+    sign: signVal,
     timestamp: String(timeVal)
   };
 }
