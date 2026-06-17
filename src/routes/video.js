@@ -899,49 +899,94 @@ router.post('/report', checkAuth(false), async (req, res) => {
 });
 
 // 6. GET /api/video/search
-// Search public cached videos
+// Search public cached videos with pagination
 router.get('/search', checkAuth(false), async (req, res) => {
-  const { query, order } = req.query;
-  try {
-    const snapshot = await db.collection('videos').get();
-    let list = [];
-    snapshot.forEach(doc => {
-      list.push(doc.data());
-    });
+  const { query, order, limit = 30, lastKey } = req.query;
+  const limitVal = parseInt(limit) || 30;
 
-    // filter by title query
+  try {
+    let list = [];
+    let nextLastKey = null;
+
     if (query && query.trim()) {
+      // For text query, pull a larger batch and filter in-memory since Firestore doesn't support full-text search
+      const snapshot = await db.collection('videos')
+        .orderBy('parsedAt', 'desc')
+        .limit(300)
+        .get();
+
+      snapshot.forEach(doc => {
+        list.push(doc.data());
+      });
+
       const q = query.toLowerCase().trim();
       list = list.filter(v => (v.title || '').toLowerCase().includes(q));
-    }
+      list = list.filter(v => v.status !== 'hidden');
 
-    // Only return videos that have been played at least once and are not hidden
-    list = list.filter(v => (v.viewsCount || 0) > 0 && v.status !== 'hidden');
+      if (order === 'viewsCount') {
+        list.sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
+      } else {
+        list.sort((a, b) => {
+          const tA = a.parsedAt?._seconds || new Date(a.parsedAt).getTime();
+          const tB = b.parsedAt?._seconds || new Date(b.parsedAt).getTime();
+          return tB - tA;
+        });
+      }
 
-    // sort ordering
-    if (order === 'viewsCount') {
-      list.sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
-    } else if (order === 'parsedAt') {
-      list.sort((a, b) => {
-        const tA = a.parsedAt?._seconds || new Date(a.parsedAt).getTime();
-        const tB = b.parsedAt?._seconds || new Date(b.parsedAt).getTime();
-        return tB - tA;
+      list = list.slice(0, limitVal);
+    } else {
+      // Efficient cursor pagination
+      let queryRef = db.collection('videos');
+
+      if (order === 'viewsCount') {
+        queryRef = queryRef.orderBy('viewsCount', 'desc').orderBy('parsedAt', 'desc');
+      } else {
+        queryRef = queryRef.orderBy('parsedAt', 'desc');
+      }
+
+      if (lastKey) {
+        const lastDoc = await db.collection('videos').doc(lastKey).get();
+        if (lastDoc.exists) {
+          queryRef = queryRef.startAfter(lastDoc);
+        }
+      }
+
+      // Fetch a bit extra in case some are hidden
+      const fetchLimit = limitVal + 5;
+      queryRef = queryRef.limit(fetchLimit);
+
+      const snapshot = await queryRef.get();
+      snapshot.forEach(doc => {
+        list.push(doc.data());
       });
+
+      // Filter hidden ones
+      list = list.filter(v => v.status !== 'hidden');
+      list = list.slice(0, limitVal);
+
+      if (list.length >= limitVal) {
+        nextLastKey = list[list.length - 1].id;
+      }
     }
 
-    // Dynamically rebuild streamUrl in search lists to reflect the active Worker configuration
     const host = req.get('host');
     const protocol = getProtocol(req);
     const systemNdus = await selectActiveCookie(req.user);
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
+
     list = list.map(v => ({
       ...v,
       thumbnail: v.thumbnail || buildThumbnailUrl(protocol, host, v.id),
       streamUrl: v.dlink ? buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title) : ""
     }));
 
-    res.json({ status: 'success', data: list });
+    res.json({
+      status: 'success',
+      data: list,
+      lastKey: nextLastKey
+    });
   } catch (error) {
+    console.error('[Video API] Search error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
