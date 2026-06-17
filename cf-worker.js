@@ -535,7 +535,7 @@ export default {
       // 1. Decrypt token and handle direct dlink or on-the-fly raw URL resolution
       const decrypted = await decryptToken(token, secretKey);
       let dlink = decrypted.dlink;
-      const ndus = decrypted.ndus;
+      let ndus = decrypted.ndus;
       const rawUrl = decrypted.rawUrl;
 
       if (!dlink && rawUrl) {
