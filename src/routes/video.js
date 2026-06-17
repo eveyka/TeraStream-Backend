@@ -945,6 +945,14 @@ router.get('/search', checkAuth(false), async (req, res) => {
           v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
         });
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
+      } else if (order === 'forYou') {
+        list.forEach(v => {
+          const featuredBoost = v.isFeatured ? 10000 : 0;
+          const titleFactor = (v.title || '').length * 0.5;
+          const viewsFactor = (v.viewsCount || 0) * 0.5;
+          v.forYouScore = featuredBoost + viewsFactor + titleFactor;
+        });
+        list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
       } else {
         list.sort((a, b) => {
           const tA = getParsedAtMs(a.parsedAt);
@@ -978,6 +986,44 @@ router.get('/search', checkAuth(false), async (req, res) => {
 
         // Sort by trendingScore descending
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
+
+        // Paginate in-memory using lastKey (document id)
+        let startIndex = 0;
+        if (lastKey) {
+          const idx = list.findIndex(v => v.id === lastKey);
+          if (idx !== -1) {
+            startIndex = idx + 1;
+          }
+        }
+        const paginatedList = list.slice(startIndex, startIndex + limitVal);
+        if (startIndex + limitVal < list.length) {
+          nextLastKey = paginatedList[paginatedList.length - 1].id;
+        }
+        list = paginatedList;
+      } else if (order === 'forYou') {
+        // Query the last 200 videos to compute personal/featured scores
+        const snapshot = await db.collection('videos')
+          .orderBy('parsedAt', 'desc')
+          .limit(200)
+          .get();
+
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
+
+        // Filter hidden
+        list = list.filter(v => v.status !== 'hidden');
+
+        // Compute forYou scores
+        list.forEach(v => {
+          const featuredBoost = v.isFeatured ? 10000 : 0;
+          const titleFactor = (v.title || '').length * 0.5;
+          const viewsFactor = (v.viewsCount || 0) * 0.5;
+          v.forYouScore = featuredBoost + viewsFactor + titleFactor;
+        });
+
+        // Sort by forYouScore descending
+        list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
 
         // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
