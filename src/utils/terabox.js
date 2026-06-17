@@ -21,13 +21,14 @@ setInterval(() => {
  */
 function extractShortUrl(rawUrl) {
   if (!rawUrl) return null;
+  const cleanUrl = rawUrl.trim().replace(/[\r\n\t]/g, '');
   // If it's already a short token (does not contain slashes or protocol)
-  if (!rawUrl.includes("://") && !rawUrl.includes("/")) {
-    if (rawUrl.startsWith("1")) return rawUrl.substring(1);
-    return rawUrl;
+  if (!cleanUrl.includes("://") && !cleanUrl.includes("/")) {
+    if (cleanUrl.startsWith("1")) return cleanUrl.substring(1);
+    return cleanUrl;
   }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(cleanUrl);
     let shorturl = null;
 
     // Pattern 1: /s/1AbCdEf or /s/AbCdEf
@@ -501,10 +502,11 @@ function decryptStreamToken(token) {
  * Builds a secure streaming proxy URL. Supports both direct dlinks and raw share URLs.
  */
 function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title) {
-  const isRaw = dlinkOrRawUrl && (dlinkOrRawUrl.includes('/s/') || dlinkOrRawUrl.includes('surl=') || (!dlinkOrRawUrl.includes('pcs/file') && !dlinkOrRawUrl.includes('pcs/active')));
+  const cleanUrl = dlinkOrRawUrl ? dlinkOrRawUrl.trim().replace(/[\r\n\t]/g, '') : '';
+  const isRaw = cleanUrl && (cleanUrl.includes('/s/') || cleanUrl.includes('surl=') || (!cleanUrl.includes('pcs/file') && !cleanUrl.includes('pcs/active')));
   const tokenPayload = isRaw
-    ? JSON.stringify({ rawUrl: dlinkOrRawUrl, ndus })
-    : JSON.stringify({ dlink: dlinkOrRawUrl, ndus });
+    ? JSON.stringify({ rawUrl: cleanUrl, ndus })
+    : JSON.stringify({ dlink: cleanUrl, ndus });
 
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')

@@ -34,12 +34,13 @@ function corsHeaders(extra = {}) {
 
 function extractShortUrl(rawUrl) {
   if (!rawUrl) return null;
-  if (!rawUrl.includes("://") && !rawUrl.includes("/")) {
-    if (rawUrl.startsWith("1")) return rawUrl.substring(1);
-    return rawUrl;
+  const cleanUrl = rawUrl.trim().replace(/[\r\n\t]/g, '');
+  if (!cleanUrl.includes("://") && !cleanUrl.includes("/")) {
+    if (cleanUrl.startsWith("1")) return cleanUrl.substring(1);
+    return cleanUrl;
   }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(cleanUrl);
     let shorturl = null;
     const sMatch = parsed.pathname.match(/\/s\/(1[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+)/);
     if (sMatch && sMatch[1]) {
