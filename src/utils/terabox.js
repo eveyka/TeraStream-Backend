@@ -503,7 +503,12 @@ function decryptStreamToken(token) {
  */
 function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title) {
   const cleanUrl = dlinkOrRawUrl ? dlinkOrRawUrl.trim().replace(/[\r\n\t]/g, '') : '';
-  const isRaw = cleanUrl && (cleanUrl.includes('/s/') || cleanUrl.includes('surl=') || (!cleanUrl.includes('pcs/file') && !cleanUrl.includes('pcs/active')));
+  const isRaw = cleanUrl && (
+    cleanUrl.includes('/s/') || 
+    cleanUrl.includes('surl=') || 
+    cleanUrl.includes('sharing/link') || 
+    (!cleanUrl.includes('/') && !cleanUrl.includes('://'))
+  );
   const tokenPayload = isRaw
     ? JSON.stringify({ rawUrl: cleanUrl, ndus })
     : JSON.stringify({ dlink: cleanUrl, ndus });
