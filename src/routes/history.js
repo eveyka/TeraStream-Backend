@@ -14,34 +14,40 @@ router.get('/', checkAuth(true), async (req, res) => {
   }
 
   try {
+    // READ 1: all history records for this user
     const historySnapshot = await db.collection('history').where('uid', '==', uid).get();
     
     if (historySnapshot.empty) {
       return res.json({ status: 'success', data: [] });
     }
 
-    // Resolve video details for each history record concurrently
-    const promises = historySnapshot.docs.map(async (doc) => {
-      const histData = doc.data();
-      if (!histData.videoId) return null;
-      const videoDoc = await db.collection('videos').doc(histData.videoId).get();
-      if (videoDoc.exists && videoDoc.data().status !== 'hidden') {
-        const vData = videoDoc.data();
-        const host = req.get('host');
-        const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-        vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, histData.videoId);
-        return {
-          progress: histData.progress || 0,
-          duration: histData.duration || 0,
-          watchedAt: histData.watchedAt,
-          ...vData
-        };
-      }
-      return null;
-    });
+    const histDocs = historySnapshot.docs.map(doc => doc.data()).filter(d => !!d.videoId);
 
-    const resolvedHistory = await Promise.all(promises);
-    const historyItems = resolvedHistory.filter(item => item !== null);
+    if (histDocs.length === 0) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    // READ 2: batch-fetch ALL video docs in a single Firestore call
+    const videoRefs = histDocs.map(h => db.collection('videos').doc(h.videoId));
+    const videoDocs = await db.getAll(...videoRefs);
+
+    const host = req.get('host');
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+
+    const historyItems = [];
+    videoDocs.forEach((videoDoc, i) => {
+      if (videoDoc.exists) {
+        const vData = videoDoc.data();
+        if (vData.status === 'hidden') return;
+        vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, histDocs[i].videoId);
+        historyItems.push({
+          progress: histDocs[i].progress || 0,
+          duration: histDocs[i].duration || 0,
+          watchedAt: histDocs[i].watchedAt,
+          ...vData
+        });
+      }
+    });
 
     // Sort by watched date descending
     historyItems.sort((a, b) => {
@@ -59,6 +65,7 @@ router.get('/', checkAuth(true), async (req, res) => {
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
+
 
 // 2. POST /api/history/add
 // Add history record or update playback progress

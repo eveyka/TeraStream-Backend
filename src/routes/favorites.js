@@ -130,32 +130,38 @@ router.get('/', checkAuth(true), async (req, res) => {
   }
 
   try {
+    // READ 1: Fetch all user favorite records
     const favsSnapshot = await db.collection('favorites').where('uid', '==', uid).get();
     
     if (favsSnapshot.empty) {
       return res.json({ status: 'success', data: [] });
     }
 
-    // Resolve details for each favorite video concurrently
-    const promises = favsSnapshot.docs.map(async (doc) => {
-      const favData = doc.data();
-      if (!favData.videoId) return null;
-      const videoDoc = await db.collection('videos').doc(favData.videoId).get();
-      if (videoDoc.exists && videoDoc.data().status !== 'hidden') {
-        const vData = videoDoc.data();
-        const host = req.get('host');
-        const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-        vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, favData.videoId);
-        return {
-          savedAt: favData.savedAt,
-          ...vData
-        };
-      }
-      return null;
-    });
+    const favDocs = favsSnapshot.docs.map(doc => doc.data()).filter(d => !!d.videoId);
 
-    const resolvedFavorites = await Promise.all(promises);
-    const favorites = resolvedFavorites.filter(item => item !== null);
+    if (favDocs.length === 0) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    // READ 2: Batch-fetch ALL video docs in a single Firestore call (not N separate calls)
+    const videoRefs = favDocs.map(f => db.collection('videos').doc(f.videoId));
+    const videoDocs = await db.getAll(...videoRefs);
+
+    const host = req.get('host');
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+
+    const favorites = [];
+    videoDocs.forEach((videoDoc, i) => {
+      if (videoDoc.exists) {
+        const vData = videoDoc.data();
+        if (vData.status === 'hidden') return;
+        vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, favDocs[i].videoId);
+        favorites.push({
+          savedAt: favDocs[i].savedAt,
+          ...vData
+        });
+      }
+    });
 
     // Sort by save date descending
     favorites.sort((a, b) => {
@@ -173,5 +179,6 @@ router.get('/', checkAuth(true), async (req, res) => {
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
+
 
 module.exports = router;
