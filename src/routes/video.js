@@ -827,12 +827,60 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     // Always resolve a fresh link dynamically on-the-fly from the Raw URL
     const customCookie = req.headers['x-terabox-cookie'] || null;
-    const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+    
+    let freshParsed;
+    let activeCookie;
+    
+    const resolvedAt = videoData.resolvedAt?._seconds 
+      ? new Date(videoData.resolvedAt._seconds * 1000) 
+      : videoData.resolvedAt 
+        ? new Date(videoData.resolvedAt) 
+        : null;
+    const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
+    const isCacheValid = cacheAge !== null && cacheAge < 2 * 60 * 60 * 1000;
+
+    if (!customCookie && isCacheValid && videoData.dlink && videoData.activeCookie) {
+      console.log(`[Details API Cache] Hit Firestore cache for video ${id}`);
+      activeCookie = videoData.activeCookie;
+      freshParsed = {
+        title: videoData.title,
+        size: videoData.size,
+        thumbnail: videoData.thumbnail,
+        dlink: videoData.dlink,
+        shortUrl: videoData.shortUrl,
+        fs_id: videoData.fs_id,
+        jsToken: videoData.jsToken || "",
+        logid: videoData.logid || "",
+        shareid: videoData.shareid || "",
+        uk: videoData.uk || "",
+        sign: videoData.sign || "",
+        timestamp: videoData.timestamp || ""
+      };
+    } else {
+      console.log(`[Details API] Cache miss or custom cookie. Resolving fresh link dynamically...`);
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+      freshParsed = resolved.parsedData;
+      activeCookie = resolved.activeCookie;
+
+      // Update the cache in Firestore asynchronously in background (only if no custom cookie is used)
+      if (!customCookie) {
+        const updatePayload = {
+          dlink: freshParsed.dlink,
+          activeCookie: activeCookie,
+          uk: freshParsed.uk || "",
+          shareid: freshParsed.shareid || "",
+          sign: freshParsed.sign || "",
+          timestamp: freshParsed.timestamp || "",
+          resolvedAt: new Date()
+        };
+        db.collection('videos').doc(id).update(updatePayload).catch(e => {
+          console.error(`[Details API] Failed to save resolved cache in Firestore:`, e.message);
+        });
+      }
+    }
     
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
-
-    // Note: We do NOT save/update the resolved play fields in the database!
 
     // Return the dynamically populated video data
     const runtimeVideoData = {
@@ -988,8 +1036,58 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user);
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
-    // Dynamically resolve fresh streaming parameters on the fly
-    const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+    // Check Firestore cache before resolving
+    const isCustomCookie = !!req.headers['x-terabox-cookie'];
+    let freshParsed;
+    let activeCookie = activeNdus;
+
+    const resolvedAt = videoData.resolvedAt?._seconds 
+      ? new Date(videoData.resolvedAt._seconds * 1000) 
+      : videoData.resolvedAt 
+        ? new Date(videoData.resolvedAt) 
+        : null;
+    const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
+    const isCacheValid = cacheAge !== null && cacheAge < 2 * 60 * 60 * 1000;
+
+    if (!isCustomCookie && isCacheValid && videoData.dlink && videoData.activeCookie) {
+      console.log(`[HLS Playlist Cache] Hit Firestore cache for video ${id}`);
+      activeCookie = videoData.activeCookie;
+      freshParsed = {
+        title: videoData.title,
+        size: videoData.size,
+        thumbnail: videoData.thumbnail,
+        dlink: videoData.dlink,
+        shortUrl: videoData.shortUrl,
+        fs_id: videoData.fs_id,
+        jsToken: videoData.jsToken || "",
+        logid: videoData.logid || "",
+        shareid: videoData.shareid || "",
+        uk: videoData.uk || "",
+        sign: videoData.sign || "",
+        timestamp: videoData.timestamp || ""
+      };
+    } else {
+      console.log(`[HLS Playlist] Cache miss or custom cookie. Resolving fresh link...`);
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+      freshParsed = resolved.parsedData;
+      activeCookie = resolved.activeCookie;
+
+      // Update cache in Firestore asynchronously in background (only if no custom cookie is used)
+      if (!isCustomCookie) {
+        const updatePayload = {
+          dlink: freshParsed.dlink,
+          activeCookie: activeCookie,
+          uk: freshParsed.uk || "",
+          shareid: freshParsed.shareid || "",
+          sign: freshParsed.sign || "",
+          timestamp: freshParsed.timestamp || "",
+          resolvedAt: new Date()
+        };
+        db.collection('videos').doc(id).update(updatePayload).catch(e => {
+          console.error(`[HLS Playlist Cache] Failed to save resolved cache in Firestore:`, e.message);
+        });
+      }
+    }
 
     const host = req.get('host');
     const protocol = getProtocol(req);
