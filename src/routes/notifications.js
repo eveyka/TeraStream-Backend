@@ -38,18 +38,8 @@ router.get('/', checkAuth(false), async (req, res) => {
 
   try {
     const notificationsRef = db.collection('notifications');
-    let snapshot = await notificationsRef.get();
-    
-    if (snapshot.empty) {
-      // Seed default notifications into DB
-      const batchPromises = DEFAULT_NOTIFICATIONS.map(async (n) => {
-        await notificationsRef.doc(n.id).set(n);
-      });
-      await Promise.all(batchPromises);
-      
-      // Re-fetch snapshot to get populated DB state
-      snapshot = await notificationsRef.get();
-    }
+    // ONLY fetch notifications created by the admin
+    const snapshot = await notificationsRef.where('byAdmin', '==', true).get();
 
     const notifications = [];
 

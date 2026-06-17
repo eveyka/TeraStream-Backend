@@ -717,28 +717,39 @@ router.get('/downloads', checkAuth(true), async (req, res) => {
     const host = req.get('host');
     const protocol = getProtocol(req);
 
-    // Resolve video details for each download record concurrently
-    const promises = snapshot.docs.map(async (doc) => {
-      const dlData = doc.data();
-      if (!dlData.videoId) return null;
-      const videoDoc = await db.collection('videos').doc(dlData.videoId).get();
-      if (videoDoc.exists) {
-        return {
+    const dlDocs = snapshot.docs.map(doc => doc.data()).filter(d => !!d.videoId);
+    if (dlDocs.length === 0) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    // Resolve unique video details in a single batch read to minimize Firestore reads
+    const uniqueVideoIds = [...new Set(dlDocs.map(d => d.videoId))];
+    const videoRefs = uniqueVideoIds.map(id => db.collection('videos').doc(id));
+    const videoDocs = await db.getAll(...videoRefs);
+
+    const videoMap = {};
+    videoDocs.forEach(doc => {
+      if (doc.exists) {
+        videoMap[doc.id] = doc.data();
+      }
+    });
+
+    const downloadItems = [];
+    dlDocs.forEach(dlData => {
+      const vData = videoMap[dlData.videoId];
+      if (vData) {
+        downloadItems.push({
           id: dlData.id,
           videoId: dlData.videoId,
           status: dlData.status || 'completed',
           progress: dlData.progress || 100,
           downloadedAt: dlData.downloadedAt,
-          title: videoDoc.data().title,
-          size: videoDoc.data().size,
-          thumbnail: videoDoc.data().thumbnail || buildThumbnailUrl(protocol, host, dlData.videoId),
-        };
+          title: vData.title,
+          size: vData.size,
+          thumbnail: vData.thumbnail || buildThumbnailUrl(protocol, host, dlData.videoId),
+        });
       }
-      return null;
     });
-
-    const resolvedDownloads = await Promise.all(promises);
-    const downloadItems = resolvedDownloads.filter(item => item !== null);
 
     // Sort by downloaded date descending
     downloadItems.sort((a, b) => {

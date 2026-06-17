@@ -251,8 +251,8 @@ router.delete('/users/delete', async (req, res) => {
 
 // 5. POST /api/admin/notifications
 // Publish a new announcement notification
-router.post('/notifications', async (req, res) => {
-  const { title, message, type, targetRole } = req.body;
+router.post('/notifications', upload.single('image'), async (req, res) => {
+  const { title, message, type, targetRole, imageUrl } = req.body;
 
   if (!title || !message || !type || !targetRole) {
     return res.status(400).json({ status: 'error', message: 'All fields are required.' });
@@ -260,12 +260,28 @@ router.post('/notifications', async (req, res) => {
 
   try {
     const notificationId = `nt_${Date.now()}`;
+    let finalImageUrl = imageUrl || '';
+
+    if (req.file) {
+      const r2Key = `notifications/${notificationId}_${Date.now()}.jpg`;
+      console.log(`[Admin Notification API] Uploading image to R2: ${r2Key}`);
+      const success = await uploadToR2(r2Key, req.file.buffer, req.file.mimetype || 'image/jpeg');
+      if (success) {
+        finalImageUrl = getR2PublicUrl(r2Key);
+        console.log(`[Admin Notification API] Image uploaded successfully. URL: ${finalImageUrl}`);
+      } else {
+        console.error('[Admin Notification API] R2 Upload failed, continuing without image.');
+      }
+    }
+
     const notification = {
       id: notificationId,
       title,
       message,
       type, // 'info' | 'alert' | 'news'
       targetRole, // 'all' | 'user' | 'admin'
+      image: finalImageUrl,
+      byAdmin: true,
       createdAt: new Date()
     };
 
@@ -277,6 +293,7 @@ router.post('/notifications', async (req, res) => {
       data: notification
     });
   } catch (error) {
+    console.error('[Admin Notification API] Broadcast error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });

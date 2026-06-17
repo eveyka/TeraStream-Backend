@@ -180,19 +180,24 @@ router.get('/:id', checkAuth(true), async (req, res) => {
       return res.status(403).json({ status: 'error', message: 'Unauthorized access to playlist.' });
     }
 
-    // Resolve details for each video in the playlist
+    // Resolve details for each video in the playlist in a batch fetch to minimize Firestore reads
     const resolvedVideos = [];
     if (playlist.videoIds && playlist.videoIds.length > 0) {
-      for (const videoId of playlist.videoIds) {
-        const videoDoc = await db.collection('videos').doc(videoId).get();
-        if (videoDoc.exists && videoDoc.data().status !== 'hidden') {
+      const videoRefs = playlist.videoIds.map(id => db.collection('videos').doc(id));
+      const videoDocs = await db.getAll(...videoRefs);
+      
+      const host = req.get('host');
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+
+      videoDocs.forEach((videoDoc, i) => {
+        if (videoDoc.exists) {
           const vData = videoDoc.data();
-          const host = req.get('host');
-          const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-          vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, videoId);
-          resolvedVideos.push(vData);
+          if (vData.status !== 'hidden') {
+            vData.thumbnail = vData.thumbnail || buildThumbnailUrl(protocol, host, playlist.videoIds[i]);
+            resolvedVideos.push(vData);
+          }
         }
-      }
+      });
     }
 
     res.json({

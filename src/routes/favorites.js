@@ -180,5 +180,59 @@ router.get('/', checkAuth(true), async (req, res) => {
   }
 });
 
+// 4. GET /api/favorites/ids
+// Get only the video IDs of user's favorites (to save reads on list screens like ViralVideos)
+router.get('/ids', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.json({ status: 'success', data: [] });
+  }
+
+  try {
+    const favsSnapshot = await db.collection('favorites').where('uid', '==', uid).get();
+    
+    if (favsSnapshot.empty) {
+      return res.json({ status: 'success', data: [] });
+    }
+
+    const videoIds = favsSnapshot.docs.map(doc => doc.data().videoId).filter(id => !!id);
+    res.json({
+      status: 'success',
+      data: videoIds
+    });
+  } catch (error) {
+    console.error('[Favorites API] Get IDs error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 5. GET /api/favorites/check/:videoId
+// Check if a specific video is favorited by the user (only requires 1 read)
+router.get('/check/:videoId', checkAuth(true), async (req, res) => {
+  const { videoId } = req.params;
+  const uid = req.user.uid;
+
+  if (uid === 'guest') {
+    return res.json({ status: 'success', isFavorited: false });
+  }
+
+  if (!videoId) {
+    return res.status(400).json({ status: 'error', message: 'videoId is required.' });
+  }
+
+  try {
+    const favId = `${uid}_${videoId}`;
+    const favDoc = await db.collection('favorites').doc(favId).get();
+    
+    res.json({
+      status: 'success',
+      isFavorited: favDoc.exists
+    });
+  } catch (error) {
+    console.error('[Favorites API] Check error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
 
 module.exports = router;
