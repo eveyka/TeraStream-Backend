@@ -298,6 +298,79 @@ router.post('/notifications', upload.single('image'), async (req, res) => {
   }
 });
 
+// 5.1 GET /api/admin/notifications
+// Fetch all announcements for admin dashboard listing
+router.get('/notifications', async (req, res) => {
+  try {
+    const snapshot = await db.collection('notifications').where('byAdmin', '==', true).get();
+    const list = [];
+    snapshot.forEach(doc => {
+      list.push(doc.data());
+    });
+    // Sort by createdAt descending
+    list.sort((a, b) => {
+      const tA = a.createdAt?._seconds || new Date(a.createdAt).getTime();
+      const tB = b.createdAt?._seconds || new Date(b.createdAt).getTime();
+      return tB - tA;
+    });
+    res.json({ status: 'success', data: list });
+  } catch (error) {
+    console.error('[Admin API] List notifications error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 5.2 DELETE /api/admin/notifications/:id
+// Delete an announcement
+router.delete('/notifications/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await db.collection('notifications').doc(id).delete();
+    res.json({ status: 'success', message: 'Announcement deleted successfully.' });
+  } catch (error) {
+    console.error('[Admin API] Delete notification error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 5.3 PUT /api/admin/notifications/:id
+// Edit an announcement (supports optional R2 image upload or URL)
+router.put('/notifications/:id', upload.single('image'), async (req, res) => {
+  const { id } = req.params;
+  const { title, message, type, targetRole, imageUrl } = req.body;
+
+  try {
+    const docRef = db.collection('notifications').doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Announcement not found.' });
+    }
+
+    const updates = { updatedAt: new Date() };
+    if (title !== undefined) updates.title = title;
+    if (message !== undefined) updates.message = message;
+    if (type !== undefined) updates.type = type;
+    if (targetRole !== undefined) updates.targetRole = targetRole;
+
+    if (req.file) {
+      const r2Key = `notifications/${id}_${Date.now()}.jpg`;
+      console.log(`[Admin Notification API] Updating image on R2: ${r2Key}`);
+      const success = await uploadToR2(r2Key, req.file.buffer, req.file.mimetype || 'image/jpeg');
+      if (success) {
+        updates.image = getR2PublicUrl(r2Key);
+      }
+    } else if (imageUrl !== undefined) {
+      updates.image = imageUrl;
+    }
+
+    await docRef.update(updates);
+    res.json({ status: 'success', message: 'Announcement updated successfully.', data: updates });
+  } catch (error) {
+    console.error('[Admin API] Update notification error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 6. POST /api/admin/video/featured
 // Toggle featured status of a video
 router.post('/video/featured', async (req, res) => {
