@@ -939,7 +939,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
       let queryRef = db.collection('videos');
 
       if (order === 'viewsCount') {
-        queryRef = queryRef.orderBy('viewsCount', 'desc').orderBy('parsedAt', 'desc');
+        queryRef = queryRef.orderBy('viewsCount', 'desc');
       } else {
         queryRef = queryRef.orderBy('parsedAt', 'desc');
       }
