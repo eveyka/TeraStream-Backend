@@ -475,17 +475,6 @@ export default {
 
         if (dlRes.status >= 300 && dlRes.status < 400) {
           const dlink = dlRes.headers.get("location") || "";
-          
-          if (dlink) {
-            const teraH = new Headers();
-            teraH.set("User-Agent", UA);
-            teraH.set("Referer", "https://www.terabox.com/");
-            if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
-            ctx.waitUntil(getMetadataWithCache(dlink, teraH).catch(e => {
-              console.warn("[Worker resolve_download] Pre-warm metadata cache failed:", e.message);
-            }));
-          }
-
           return new Response(JSON.stringify({ error: false, dlink }), {
             headers: corsHeaders({ "Content-Type": "application/json" })
           });
@@ -493,19 +482,7 @@ export default {
 
         const dlData = await dlRes.json().catch(() => ({}));
         if (dlData.errno === 0 && dlData.dlink) {
-          const dlink = dlData.dlink;
-          
-          if (dlink) {
-            const teraH = new Headers();
-            teraH.set("User-Agent", UA);
-            teraH.set("Referer", "https://www.terabox.com/");
-            if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
-            ctx.waitUntil(getMetadataWithCache(dlink, teraH).catch(e => {
-              console.warn("[Worker resolve_download] Pre-warm metadata cache failed:", e.message);
-            }));
-          }
-
-          return new Response(JSON.stringify({ error: false, dlink }), {
+          return new Response(JSON.stringify({ error: false, dlink: dlData.dlink }), {
             headers: corsHeaders({ "Content-Type": "application/json" })
           });
         }
@@ -588,10 +565,7 @@ export default {
           } else {
             // Call Vercel backend to resolve on-the-fly using Vercel's cookie rotation pool
             const backendHost = "https://tera-stream-backend.vercel.app";
-            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
-            if (ndus) {
-              resolveApiUrl += `&cookie=${encodeURIComponent(ndus)}`;
-            }
+            const resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
             
             const resolveRes = await fetch(resolveApiUrl);
             const resolveData = await resolveRes.json();
