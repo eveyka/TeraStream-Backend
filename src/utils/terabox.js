@@ -498,10 +498,14 @@ function decryptStreamToken(token) {
 }
 
 /**
- * Builds a secure streaming proxy URL.
+ * Builds a secure streaming proxy URL. Supports both direct dlinks and raw share URLs.
  */
-function buildProxyStreamUrl(protocol, host, dlink, ndus, title) {
-  const tokenPayload = JSON.stringify({ dlink, ndus });
+function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title) {
+  const isRaw = dlinkOrRawUrl && (dlinkOrRawUrl.includes('/s/') || dlinkOrRawUrl.includes('surl=') || (!dlinkOrRawUrl.includes('pcs/file') && !dlinkOrRawUrl.includes('pcs/active')));
+  const tokenPayload = isRaw
+    ? JSON.stringify({ rawUrl: dlinkOrRawUrl, ndus })
+    : JSON.stringify({ dlink: dlinkOrRawUrl, ndus });
+
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
     .replace(/[^\w\s\-\.]/g, '') // remove special chars

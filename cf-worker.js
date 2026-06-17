@@ -32,6 +32,30 @@ function corsHeaders(extra = {}) {
   };
 }
 
+function extractShortUrl(rawUrl) {
+  if (!rawUrl) return null;
+  if (!rawUrl.includes("://") && !rawUrl.includes("/")) {
+    if (rawUrl.startsWith("1")) return rawUrl.substring(1);
+    return rawUrl;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    let shorturl = null;
+    const sMatch = parsed.pathname.match(/\/s\/(1[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+)/);
+    if (sMatch && sMatch[1]) {
+      shorturl = sMatch[1];
+    } else {
+      const surl = parsed.searchParams.get("surl");
+      if (surl) shorturl = surl;
+    }
+    if (shorturl) {
+      if (shorturl.startsWith("1")) return shorturl.substring(1);
+      return shorturl;
+    }
+  } catch (_) {}
+  return null;
+}
+
 function cleanCacheKey(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -507,8 +531,47 @@ export default {
     }
 
     try {
-      // 1. Decrypt token
-      const { dlink, ndus } = await decryptToken(token, secretKey);
+      // 1. Decrypt token and handle direct dlink or on-the-fly raw URL resolution
+      const decrypted = await decryptToken(token, secretKey);
+      let dlink = decrypted.dlink;
+      const ndus = decrypted.ndus;
+      const rawUrl = decrypted.rawUrl;
+
+      if (!dlink && rawUrl) {
+        const shorturl = extractShortUrl(rawUrl);
+        if (shorturl) {
+          console.log("[Worker] Resolving raw URL on-the-fly:", rawUrl);
+          const cacheKeyStr = `https://resolved-link-cache.local/${shorturl}`;
+          const cacheKey = new Request(cacheKeyStr);
+          const cache = caches.default;
+          let cachedDlink = null;
+          try {
+            const cachedResponse = await cache.match(cacheKey);
+            if (cachedResponse) {
+              cachedDlink = await cachedResponse.text();
+              console.log("[Worker Cache] Resolved link Cache HIT:", cachedDlink);
+            }
+          } catch (_) {}
+
+          if (cachedDlink) {
+            dlink = cachedDlink;
+          } else {
+            const result = await resolveShareLink(shorturl, ndus);
+            if (result && !result.error && result.dlink) {
+              dlink = result.dlink;
+              try {
+                await cache.put(cacheKey, new Response(dlink, {
+                  headers: { "Cache-Control": "public, max-age=7200" } // 2 hours
+                }));
+                console.log("[Worker Cache] Cached resolved link.");
+              } catch (_) {}
+            } else {
+              throw new Error(result.errmsg || "failed to resolve share link");
+            }
+          }
+        }
+      }
+
       if (!dlink) return new Response("Missing dlink in token", { status: 400, headers: corsHeaders() });
 
       // 2. Build TeraBox headers

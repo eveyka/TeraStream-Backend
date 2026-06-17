@@ -335,8 +335,16 @@ router.get('/stream', async (req, res) => {
       const parsed = JSON.parse(decrypted);
       dlink = parsed.dlink;
       ndus = parsed.ndus || ndus;
+
+      // On-the-fly resolution from Raw URL if dlink is not present in token
+      const rawUrl = parsed.rawUrl;
+      if (!dlink && rawUrl) {
+        console.log(`[Video Proxy] Resolving raw URL on-the-fly: ${rawUrl}`);
+        const resolved = await parseWithCookieRotation(rawUrl, ndus);
+        dlink = resolved.parsedData.dlink;
+      }
     } catch (err) {
-      console.error('[Video Proxy] Token decryption failed:', err.message);
+      console.error('[Video Proxy] Token decryption/resolution failed:', err.message);
       return res.status(400).send('Invalid or expired stream token');
     }
   }
@@ -780,9 +788,9 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 
 
 // 5. GET /api/video/details
-// Fetch cached video info from the system (re-resolves link if older than 4 hours)
+// Fetch video info from the system and generate a streaming URL using the Raw URL directly (bypassing DB cached link)
 router.get('/details', checkAuth(false), async (req, res) => {
-  const { id, preview } = req.query;
+  const { id } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
@@ -807,98 +815,31 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     const host = req.get('host');
     const protocol = getProtocol(req);
+    const systemNdus = await selectActiveCookie(req.user);
+    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
-    if (preview === 'true') {
-      console.log(`[Details API] Fetching preview details only (bypass parsing) for video ${id}`);
-      const runtimeVideoData = {
-        ...videoData,
-        thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-        streamUrl: "",
-        hlsMasterUrl: "",
-        dlink: "",
-        activeCookie: "",
-        uk: "",
-        shareid: "",
-        sign: "",
-        timestamp: ""
-      };
-      return res.json({ status: 'success', data: runtimeVideoData });
-    }
-
-    // Always resolve a fresh link dynamically on-the-fly from the Raw URL
-    const customCookie = req.headers['x-terabox-cookie'] || null;
-    
-    let freshParsed;
-    let activeCookie;
-    
-    const resolvedAt = videoData.resolvedAt?._seconds 
-      ? new Date(videoData.resolvedAt._seconds * 1000) 
-      : videoData.resolvedAt 
-        ? new Date(videoData.resolvedAt) 
-        : null;
-    const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-    const isCacheValid = cacheAge !== null && cacheAge < 2 * 60 * 60 * 1000;
-
-    if (!customCookie && isCacheValid && videoData.dlink && videoData.activeCookie) {
-      console.log(`[Details API Cache] Hit Firestore cache for video ${id}`);
-      activeCookie = videoData.activeCookie;
-      freshParsed = {
-        title: videoData.title,
-        size: videoData.size,
-        thumbnail: videoData.thumbnail,
-        dlink: videoData.dlink,
-        shortUrl: videoData.shortUrl,
-        fs_id: videoData.fs_id,
-        jsToken: videoData.jsToken || "",
-        logid: videoData.logid || "",
-        shareid: videoData.shareid || "",
-        uk: videoData.uk || "",
-        sign: videoData.sign || "",
-        timestamp: videoData.timestamp || ""
-      };
-    } else {
-      console.log(`[Details API] Cache miss or custom cookie. Resolving fresh link dynamically...`);
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
-      freshParsed = resolved.parsedData;
-      activeCookie = resolved.activeCookie;
-
-      // Update the cache in Firestore asynchronously in background (only if no custom cookie is used)
-      if (!customCookie) {
-        const updatePayload = {
-          dlink: freshParsed.dlink,
-          activeCookie: activeCookie,
-          uk: freshParsed.uk || "",
-          shareid: freshParsed.shareid || "",
-          sign: freshParsed.sign || "",
-          timestamp: freshParsed.timestamp || "",
-          resolvedAt: new Date()
-        };
-        db.collection('videos').doc(id).update(updatePayload).catch(e => {
-          console.error(`[Details API] Failed to save resolved cache in Firestore:`, e.message);
-        });
-      }
-    }
-    
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshParsed.dlink, activeCookie, freshParsed.title);
+    // Generate the stream proxy URL directly from the Raw URL
+    const rawUrl = videoData.rawUrl || videoData.shortUrl;
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, rawUrl, activeNdus, videoData.title);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
-    // Return the dynamically populated video data
+    // Return the dynamically generated video details immediately
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
-      dlink: freshParsed.dlink,
-      activeCookie: activeCookie,
-      uk: freshParsed.uk || "",
-      shareid: freshParsed.shareid || "",
-      sign: freshParsed.sign || "",
-      timestamp: freshParsed.timestamp || ""
+      dlink: "", // no database cached direct link returned
+      activeCookie: activeNdus,
+      uk: "",
+      shareid: "",
+      sign: "",
+      timestamp: ""
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
   } catch (error) {
-    console.error('[Details API] Play resolution error:', error.message);
+    console.error('[Details API] Details resolution error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
