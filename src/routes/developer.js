@@ -17,6 +17,81 @@ function getVideoId(fs_id, shortUrl) {
   return crypto.createHash('md5').update(uniqueKey).digest('hex');
 }
 
+const DEFAULT_DEV_PLANS = [
+  {
+    id: 'api_monthly',
+    name: 'Monthly API Access',
+    badge: 'Popular',
+    origPrice: 2499,
+    price: 1599,
+    validityDays: 30,
+    requestLimit: 5000,
+    allowDownload: false,
+    features: [
+      '5,000 API requests / month',
+      'Uncapped streaming bandwidth',
+      'Only video URL parsing',
+      'Download link: Excluded',
+      'VLC, HTML5, Android embedding support'
+    ]
+  },
+  {
+    id: 'api_yearly',
+    name: 'Yearly API Access',
+    badge: 'Best Value',
+    origPrice: 19999,
+    price: 11999,
+    validityDays: 365,
+    requestLimit: 60000,
+    allowDownload: false,
+    features: [
+      '60,000 API requests / year',
+      'Uncapped streaming bandwidth',
+      'Only video URL parsing',
+      'Download link: Excluded',
+      'VLC, HTML5, Android embedding support'
+    ]
+  }
+];
+
+// 0. GET /api/developer/plans
+// Fetch developer API pricing plans (with seeding if empty)
+router.get('/plans', async (req, res) => {
+  try {
+    const plansRef = db.collection('developer_plans');
+    const snapshot = await plansRef.get();
+    
+    if (snapshot.empty) {
+      // Seed default plans into DB
+      const batchPromises = DEFAULT_DEV_PLANS.map(async (plan) => {
+        await plansRef.doc(plan.id).set(plan);
+      });
+      await Promise.all(batchPromises);
+      
+      return res.json({
+        status: 'success',
+        data: DEFAULT_DEV_PLANS
+      });
+    }
+    
+    const plans = [];
+    snapshot.forEach(doc => {
+      plans.push(doc.data());
+    });
+    
+    // Sort plans by validityDays
+    plans.sort((a, b) => (a.validityDays || 0) - (b.validityDays || 0));
+
+    res.json({
+      status: 'success',
+      data: plans
+    });
+  } catch (error) {
+    console.error('[Developer Router] Fetch plans error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to retrieve developer plans config.' });
+  }
+});
+
 // 1. POST /api/developer/key/request
 // Requests a developer plan / API Key
 router.post('/key/request', checkAuth(true), async (req, res) => {
@@ -72,21 +147,23 @@ router.post('/key/request', checkAuth(true), async (req, res) => {
 // Create a Razorpay Order for Developer Plans
 router.post('/key/create-order', checkAuth(true), async (req, res) => {
   const { planId } = req.body;
-  if (!planId || !['api_play_only', 'api_full_access'].includes(planId)) {
+  if (!planId) {
     return res.status(400).json({ status: 'error', message: 'Invalid or missing developer planId.' });
   }
 
-  // Prices in INR:
-  // api_play_only: ₹1599
-  // api_full_access: ₹2999
-  const planPrice = planId === 'api_play_only' ? 1599 : 2999;
-
   try {
+    // Fetch plan details from developer_plans database
+    const planDoc = await db.collection('developer_plans').doc(planId).get();
+    if (!planDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Selected developer plan not found.' });
+    }
+    const plan = planDoc.data();
+
     if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
       return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
     }
 
-    const amountInPaise = Math.round(planPrice * 100);
+    const amountInPaise = Math.round(plan.price * 100);
     const authHeader = 'Basic ' + Buffer.from(process.env.RAZORPAY_KEY_ID + ':' + process.env.RAZORPAY_KEY_SECRET).toString('base64');
 
     const orderRes = await axios.post('https://api.razorpay.com/v1/orders', {
@@ -125,11 +202,14 @@ router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Missing payment verification parameters.' });
   }
 
-  if (!['api_play_only', 'api_full_access'].includes(planId)) {
-    return res.status(400).json({ status: 'error', message: 'Invalid developer planId.' });
-  }
-
   try {
+    // Fetch plan details from developer_plans database
+    const planDoc = await db.collection('developer_plans').doc(planId).get();
+    if (!planDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Selected developer plan not found.' });
+    }
+    const plan = planDoc.data();
+
     if (!process.env.RAZORPAY_KEY_SECRET) {
       return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
     }
@@ -143,11 +223,9 @@ router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
       return res.status(400).json({ status: 'error', message: 'Payment verification failed: invalid signature.' });
     }
 
-    const planPrice = planId === 'api_play_only' ? 1599 : 2999;
-    const allowDownload = planId === 'api_full_access';
-
+    const validityDays = plan.validityDays || 30;
     const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 30); // 30 days validity
+    expiresAt.setDate(expiresAt.getDate() + validityDays);
 
     const apiKey = 'ts_live_' + crypto.randomBytes(20).toString('hex');
 
@@ -155,11 +233,11 @@ router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
       planId,
       status: 'active',
       apiKey,
-      requestLimit: 5000,
+      requestLimit: plan.requestLimit || 5000,
       requestUsed: 0,
-      pricePaid: planPrice,
+      pricePaid: plan.price,
       expiresAt,
-      allowDownload,
+      allowDownload: false,
       orderId,
       paymentId,
       verifiedAt: new Date()

@@ -680,6 +680,132 @@ router.put('/plans/:id', async (req, res) => {
   }
 });
 
+// 13.1 GET /api/admin/developer-plans
+// Fetch developer pricing plans for admin
+router.get('/developer-plans', async (req, res) => {
+  try {
+    const plansRef = db.collection('developer_plans');
+    const snapshot = await plansRef.get();
+    
+    // Seed default developer plans if empty
+    if (snapshot.empty) {
+      const DEFAULT_DEV_PLANS = [
+        {
+          id: 'api_monthly',
+          name: 'Monthly API Access',
+          badge: 'Popular',
+          origPrice: 2499,
+          price: 1599,
+          validityDays: 30,
+          requestLimit: 5000,
+          allowDownload: false,
+          features: [
+            '5,000 API requests / month',
+            'Uncapped streaming bandwidth',
+            'Only video URL parsing',
+            'Download link: Excluded',
+            'VLC, HTML5, Android embedding support'
+          ]
+        },
+        {
+          id: 'api_yearly',
+          name: 'Yearly API Access',
+          badge: 'Best Value',
+          origPrice: 19999,
+          price: 11999,
+          validityDays: 365,
+          requestLimit: 60000,
+          allowDownload: false,
+          features: [
+            '60,000 API requests / year',
+            'Uncapped streaming bandwidth',
+            'Only video URL parsing',
+            'Download link: Excluded',
+            'VLC, HTML5, Android embedding support'
+          ]
+        }
+      ];
+      await Promise.all(DEFAULT_DEV_PLANS.map(plan => plansRef.doc(plan.id).set(plan)));
+      return res.json({ status: 'success', data: DEFAULT_DEV_PLANS });
+    }
+
+    const plans = [];
+    snapshot.forEach(doc => {
+      plans.push(doc.data());
+    });
+    
+    // Sort plans by validityDays
+    plans.sort((a, b) => (a.validityDays || 0) - (b.validityDays || 0));
+    res.json({ status: 'success', data: plans });
+  } catch (error) {
+    console.error('[Admin API] List developer plans error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 13.2 PUT /api/admin/developer-plans/:id
+// Update developer pricing plans
+router.put('/developer-plans/:id', async (req, res) => {
+  const { id } = req.params;
+  const { price, origPrice, requestLimit } = req.body;
+
+  if (price === undefined || origPrice === undefined) {
+    return res.status(400).json({ status: 'error', message: 'price and origPrice are required.' });
+  }
+
+  const parsedPrice = parseFloat(price);
+  const parsedOrigPrice = parseFloat(origPrice);
+
+  if (isNaN(parsedPrice) || parsedPrice <= 0) {
+    return res.status(400).json({ status: 'error', message: 'Price must be a valid positive number.' });
+  }
+  if (isNaN(parsedOrigPrice) || parsedOrigPrice < parsedPrice) {
+    return res.status(400).json({ status: 'error', message: 'Original price must be greater than or equal to the actual price.' });
+  }
+
+  const updates = {
+    price: parsedPrice,
+    origPrice: parsedOrigPrice,
+    updatedAt: new Date()
+  };
+
+  if (requestLimit !== undefined) {
+    const parsedLimit = parseInt(requestLimit);
+    if (!isNaN(parsedLimit) && parsedLimit >= 0) {
+      updates.requestLimit = parsedLimit;
+      // Also update the features list to show the new request limit text
+      const suffix = id === 'api_monthly' ? 'month' : 'year';
+      updates.features = [
+        `${parsedLimit.toLocaleString()} API requests / ${suffix}`,
+        'Uncapped streaming bandwidth',
+        'Only video URL parsing',
+        'Download link: Excluded',
+        'VLC, HTML5, Android embedding support'
+      ];
+    }
+  }
+
+  try {
+    const planRef = db.collection('developer_plans').doc(id);
+    const doc = await planRef.get();
+
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Developer plan not found.' });
+    }
+
+    await planRef.update(updates);
+
+    res.json({
+      status: 'success',
+      message: 'Developer plan updated successfully.'
+    });
+  } catch (error) {
+    console.error('[Admin API] Developer plan update error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+
 // 14. GET /api/admin/reports
 // Fetch all reported videos and details
 router.get('/reports', async (req, res) => {
