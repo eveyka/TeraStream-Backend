@@ -16,7 +16,7 @@
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 1.5 * 1024 * 1024;    // 1.5 MB — smaller first chunk for hyper speed playback start
-const MIN_TURBO_BYTES   = 20 * 1024 * 1024;      // Enable turbo mode streaming only for files > 20 MB
+const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 28800;                 // 8 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
@@ -30,21 +30,6 @@ function corsHeaders(extra = {}) {
     "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges, X-Final-URL, X-Turbo",
     ...extra,
   };
-}
-
-function getResponseContentType(upstreamHeaders, url, fileName) {
-  const upstreamType = upstreamHeaders ? upstreamHeaders.get("content-type") : null;
-  if (upstreamType && (upstreamType.includes("mpegurl") || upstreamType.includes("mp2t"))) {
-    return upstreamType;
-  }
-  const checkStr = ((fileName || "") + " " + (url || "")).toLowerCase();
-  if (checkStr.includes(".m3u8")) {
-    return "application/x-mpegURL";
-  }
-  if (checkStr.includes(".ts")) {
-    return "video/mp2t";
-  }
-  return upstreamType || "video/mp4";
 }
 
 function extractShortUrl(rawUrl) {
@@ -615,29 +600,6 @@ export default {
       teraH.set("Referer",    "https://www.terabox.com/");
       if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
 
-      const fileName = reqUrl.searchParams.get("file_name") || "";
-      const isHls = fileName.endsWith(".m3u8") || fileName.endsWith(".ts") || dlink.includes(".m3u8") || dlink.includes(".ts");
-
-      // Handle HLS requests (.m3u8 playlists or .ts video segments) with direct, un-truncated pass-through streaming
-      if (isHls) {
-        console.log(`[Worker] HLS Request: ${fileName || "unknown"}. Fetching direct...`);
-        const { response, finalUrl } = await resolveUrl(dlink, teraH);
-        if (!response) {
-          return new Response("Failed to fetch HLS stream", { status: 502, headers: corsHeaders() });
-        }
-        
-        const contentType = getResponseContentType(response.headers, dlink, fileName);
-        const rh = new Headers();
-        Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
-        rh.delete("content-disposition");
-        rh.set("content-type", contentType);
-        
-        const cl = response.headers.get("content-length");
-        if (cl) rh.set("content-length", cl);
-        
-        return new Response(response.body, { status: response.status, headers: rh });
-      }
-
       const clientRange = request.headers.get("Range");
 
       // ── PATH A: Range request (seek / resume) ─────────────────────────────────
@@ -665,9 +627,7 @@ export default {
           const rh = new Headers(response.headers);
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
           rh.delete("content-disposition");
-          
-          const type = getResponseContentType(response.headers, targetUrl, fileName);
-          rh.set("content-type", type);
+          if (!rh.get("content-type")?.startsWith("video/")) rh.set("content-type", "video/mp4");
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
@@ -681,9 +641,7 @@ export default {
           const stream = await streamPipeline(finalUrl, teraH, seekStart, seekEnd);
           const sh = new Headers();
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "seek" })).forEach(([k, v]) => sh.set(k, v));
-          
-          const type = getResponseContentType(null, finalUrl, fileName);
-          sh.set("content-type",   type);
+          sh.set("content-type",   "video/mp4");
           sh.set("accept-ranges",  "bytes");
           sh.set("content-range",  `bytes ${seekStart}-${seekEnd}/${totalSize}`);
           sh.set("content-length", String(seekSize));
@@ -696,9 +654,7 @@ export default {
         const srh = new Headers(sr.headers);
         Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
         srh.delete("content-disposition");
-        
-        const type = getResponseContentType(sr.headers, finalUrl, fileName);
-        srh.set("content-type", type);
+        if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
         return new Response(sr.body, { status: sr.status, headers: srh });
       }
 
@@ -721,12 +677,10 @@ export default {
         ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, totalSize));
       }
 
-      const contentType = getResponseContentType(initRes.headers, finalUrl, fileName);
-
       const rh = new Headers();
       Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": totalSize >= MIN_TURBO_BYTES ? "enabled" : "disabled" }))
         .forEach(([k, v]) => rh.set(k, v));
-      rh.set("content-type",  contentType);
+      rh.set("content-type",  "video/mp4");
       rh.set("accept-ranges", "bytes");
       rh.delete("content-disposition");
 
@@ -737,23 +691,9 @@ export default {
         return new Response(stream, { status: 200, headers: rh });
 
       } else {
-        // Small file: if it fits entirely in the first chunk, stream it directly
-        if (totalSize > 0 && totalSize <= FIRST_CHUNK_BYTES) {
-          if (totalSize) rh.set("content-length", String(totalSize));
-          return new Response(initRes.body, { status: initRes.status, headers: rh });
-        } else {
-          // Otherwise, fetch the full small file cleanly without range limits (avoids 1.5MB truncation)
-          console.log("[Worker] Small file exceeds first chunk, performing direct full fetch...");
-          const sr = await fetch(finalUrl, { headers: teraH });
-          const srh = new Headers(sr.headers);
-          Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
-          srh.delete("content-disposition");
-          srh.set("content-type", contentType);
-          
-          const cl = sr.headers.get("content-length");
-          if (cl) srh.set("content-length", cl);
-          return new Response(sr.body, { status: sr.status, headers: srh });
-        }
+        // Small file: direct stream from initRes (no turbo needed)
+        if (totalSize) rh.set("content-length", String(totalSize));
+        return new Response(initRes.body, { status: initRes.status, headers: rh });
       }
 
     } catch (err) {
