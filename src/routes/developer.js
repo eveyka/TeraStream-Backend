@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
+const axios = require('axios');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { checkApiKey } = require('../middleware/apiKey');
@@ -64,6 +65,123 @@ router.post('/key/request', checkAuth(true), async (req, res) => {
   } catch (error) {
     console.error('[Developer Router] Request error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 1.1 POST /api/developer/key/create-order
+// Create a Razorpay Order for Developer Plans
+router.post('/key/create-order', checkAuth(true), async (req, res) => {
+  const { planId } = req.body;
+  if (!planId || !['api_play_only', 'api_full_access'].includes(planId)) {
+    return res.status(400).json({ status: 'error', message: 'Invalid or missing developer planId.' });
+  }
+
+  // Prices in INR:
+  // api_play_only: ₹1599
+  // api_full_access: ₹2999
+  const planPrice = planId === 'api_play_only' ? 1599 : 2999;
+
+  try {
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
+    }
+
+    const amountInPaise = Math.round(planPrice * 100);
+    const authHeader = 'Basic ' + Buffer.from(process.env.RAZORPAY_KEY_ID + ':' + process.env.RAZORPAY_KEY_SECRET).toString('base64');
+
+    const orderRes = await axios.post('https://api.razorpay.com/v1/orders', {
+      amount: amountInPaise,
+      currency: 'INR',
+      receipt: `rcpt_dev_${planId}_${Date.now()}`
+    }, {
+      headers: {
+        'Authorization': authHeader,
+        'Content-Type': 'application/json'
+      }
+    });
+
+    res.json({
+      status: 'success',
+      data: {
+        orderId: orderRes.data.id,
+        amount: orderRes.data.amount,
+        keyId: process.env.RAZORPAY_KEY_ID,
+        currency: 'INR'
+      }
+    });
+  } catch (error) {
+    console.error('[Developer API] Order creation error:', error.response?.data || error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to initialize payment gateway order.' });
+  }
+});
+
+// 1.2 POST /api/developer/key/verify-payment
+// Verify Razorpay payment and instantly activate Developer API Key
+router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
+  const { planId, orderId, paymentId, signature } = req.body;
+  const uid = req.user.uid;
+
+  if (!planId || !orderId || !paymentId || !signature) {
+    return res.status(400).json({ status: 'error', message: 'Missing payment verification parameters.' });
+  }
+
+  if (!['api_play_only', 'api_full_access'].includes(planId)) {
+    return res.status(400).json({ status: 'error', message: 'Invalid developer planId.' });
+  }
+
+  try {
+    if (!process.env.RAZORPAY_KEY_SECRET) {
+      return res.status(500).json({ status: 'error', message: 'Razorpay keys not configured on server.' });
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .update(orderId + "|" + paymentId)
+      .digest('hex');
+
+    if (expectedSignature !== signature) {
+      return res.status(400).json({ status: 'error', message: 'Payment verification failed: invalid signature.' });
+    }
+
+    const planPrice = planId === 'api_play_only' ? 1599 : 2999;
+    const allowDownload = planId === 'api_full_access';
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 30); // 30 days validity
+
+    const apiKey = 'ts_live_' + crypto.randomBytes(20).toString('hex');
+
+    const developerPlan = {
+      planId,
+      status: 'active',
+      apiKey,
+      requestLimit: 5000,
+      requestUsed: 0,
+      pricePaid: planPrice,
+      expiresAt,
+      allowDownload,
+      orderId,
+      paymentId,
+      verifiedAt: new Date()
+    };
+
+    const userRef = db.collection('users').doc(uid);
+    await userRef.update({
+      apiKey,
+      developerPlan
+    });
+
+    res.json({
+      status: 'success',
+      message: 'Developer API subscription activated successfully!',
+      data: {
+        developerPlan,
+        apiKey
+      }
+    });
+  } catch (error) {
+    console.error('[Developer API] Payment verification error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to complete developer API upgrade.' });
   }
 });
 
@@ -158,18 +276,24 @@ router.get('/parse', checkApiKey, async (req, res) => {
       console.log(`[Developer API] Updated video ${videoId} metadata in Firestore.`);
     }
 
+    const responseData = {
+      id: videoId,
+      shortUrl: parsedData.shortUrl,
+      rawUrl: url,
+      title: parsedData.title,
+      size: parsedData.size,
+      thumbnail: finalThumbnailUrl,
+      streamUrl: proxyStreamUrl
+    };
+
+    const allowDownload = req.user.developerPlan && req.user.developerPlan.allowDownload !== false;
+    if (allowDownload) {
+      responseData.dlink = parsedData.dlink;
+    }
+
     res.json({
       status: 'success',
-      data: {
-        id: videoId,
-        shortUrl: parsedData.shortUrl,
-        rawUrl: url,
-        title: parsedData.title,
-        size: parsedData.size,
-        thumbnail: finalThumbnailUrl,
-        streamUrl: proxyStreamUrl,
-        dlink: parsedData.dlink
-      }
+      data: responseData
     });
   } catch (error) {
     console.error('[Developer API] Parse error:', error.message);

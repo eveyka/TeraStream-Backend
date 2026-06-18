@@ -428,7 +428,7 @@ router.get('/developers', async (req, res) => {
 // Approves/Updates a developer's API Key and subscription limits
 router.put('/developers/:uid', async (req, res) => {
   const { uid } = req.params;
-  const { status, requestLimit, expiresAt, pricePaid } = req.body;
+  const { status, requestLimit, expiresAt, pricePaid, allowDownload } = req.body;
 
   if (!status) {
     return res.status(400).json({ status: 'error', message: 'status is required.' });
@@ -459,7 +459,8 @@ router.put('/developers/:uid', async (req, res) => {
       requestUsed: currentPlan.requestUsed || 0,
       pricePaid: parseFloat(pricePaid) || currentPlan.pricePaid || 0,
       expiresAt: expiresAt || currentPlan.expiresAt || null,
-      requestedAt: currentPlan.requestedAt || null
+      requestedAt: currentPlan.requestedAt || null,
+      allowDownload: allowDownload !== undefined ? allowDownload : (currentPlan.allowDownload !== false)
     };
 
     // Update root level apiKey for fast index querying, and plan details object
