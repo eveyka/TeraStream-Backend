@@ -411,13 +411,49 @@ async function parseTeraBoxLink(shareUrl, ndus) {
     metadata = cachedMeta.data;
   }
 
-  // If we have cached metadata, try local resolve (Strategy 1 & 2) first, and fallback to Strategy 3 on error.
+  // Strategy 0: Call Cloudflare Worker mode=resolve directly (runs on edge IPs, bypasses Vercel IP blocks, retrieves sign + dlink)
+  if (!metadata && customProxy) {
+    console.log(`[Parser] Routing full resolution via CF Worker: ${customProxy}`);
+    try {
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}/?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
+      const response = await axios.get(resolverUrl, { timeout: 10000 });
+      const result = response.data;
+      if (result && result.sign) {
+        console.log(`[Parser] CF Worker metadata resolution success. Sign obtained.`);
+        const metaPayload = {
+          title: result.title,
+          size: result.size,
+          thumbnail: result.thumbnail,
+          shortUrl: shorturl,
+          fs_id: result.fs_id,
+          jsToken: "",
+          logid: "",
+          shareid: result.shareid,
+          uk: result.uk,
+          sign: result.sign,
+          timestamp: result.timestamp,
+          file_dlink: result.dlink || null
+        };
+        metadataCache.set(cacheKey, { data: metaPayload, expiry: Date.now() + 60 * 60 * 1000 });
+        metadata = metaPayload;
+        
+        if (result.dlink && !result.error) {
+          console.log(`[Parser] CF Worker full resolution success. Returning result directly.`);
+          return result;
+        }
+      }
+    } catch (proxyErr) {
+      console.warn(`[Parser] CF Worker full resolution failed: ${proxyErr.message}. Trying other methods...`);
+    }
+  }
+
+  // If we have cached/resolved metadata, try resolving download link (Strategy 1 & 2) first, and fallback to Strategy 3 on error.
   let localResolveError = null;
   if (metadata) {
     try {
       return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
     } catch (err) {
-      console.warn(`[Parser] Cached metadata resolution failed: ${err.message}. Trying legacy proxy fallback...`);
+      console.warn(`[Parser] Metadata resolution failed: ${err.message}. Trying legacy proxy fallback...`);
       localResolveError = err;
     }
   } else {
@@ -446,15 +482,22 @@ async function parseTeraBoxLink(shareUrl, ndus) {
       thumbnail: result.thumbnail,
       shortUrl: result.shortUrl,
       fs_id: result.fs_id,
-      jsToken: result.jsToken,
-      logid: result.logid,
+      jsToken: "",
+      logid: "",
       shareid: result.shareid,
       uk: result.uk,
-      sign: result.sign,
-      timestamp: result.timestamp,
+      sign: result.sign || (metadata ? metadata.sign : ""),
+      timestamp: result.timestamp || (metadata ? metadata.timestamp : ""),
       file_dlink: null
     };
     metadataCache.set(cacheKey, { data: legacyMetadata, expiry: Date.now() + 60 * 60 * 1000 });
+    
+    // If we resolved sign/timestamp from the worker, merge them into the final fallback result
+    if (metadata && metadata.sign) {
+      result.sign = metadata.sign;
+      result.timestamp = metadata.timestamp;
+      console.log(`[Parser] Merged worker-resolved sign (${result.sign ? 'YES' : 'NO'}) and timestamp into legacy proxy result.`);
+    }
     
     return result;
   } catch (proxyErr) {
