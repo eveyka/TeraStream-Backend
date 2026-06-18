@@ -10,6 +10,7 @@ const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
+const { checkLimit, incrementLimit } = require('../utils/limits');
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -167,6 +168,12 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   try {
     const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
+
+    // Limit check
+    const limitCheck = await checkLimit(req.user, videoId);
+    if (!limitCheck.allowed) {
+      return res.status(403).json({ status: 'error', message: limitCheck.message });
+    }
 
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
@@ -584,11 +591,23 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }
     }
 
+    // Increment limit usage on successful stream track
+    await incrementLimit(req.user, videoId);
+
+    let updatedLimitUsage = null;
+    if (req.user && req.user.uid !== 'guest') {
+      const userDoc = await db.collection('users').doc(req.user.uid).get();
+      if (userDoc.exists) {
+        updatedLimitUsage = userDoc.data().limitUsage || null;
+      }
+    }
+
     res.json({ 
       status: 'success', 
       message: 'Stream tracked successfully.',
       earnedCoin,
-      coins: newCoinCount
+      coins: newCoinCount,
+      limitUsage: updatedLimitUsage
     });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -602,6 +621,12 @@ router.post('/download', checkAuth(false), async (req, res) => {
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
+    // Limit check
+    const limitCheck = await checkLimit(req.user, videoId);
+    if (!limitCheck.allowed) {
+      return res.status(403).json({ status: 'error', message: limitCheck.message });
+    }
+
     const videoRef = db.collection('videos').doc(videoId);
     const videoDoc = await videoRef.get();
     
@@ -701,10 +726,22 @@ router.post('/download', checkAuth(false), async (req, res) => {
       downloadLink = `${protocol}://${host}/api/video/stream?token=${encodeURIComponent(token)}&file_name=${fileName}&download=true`;
     }
 
+    // Increment limit usage on successful download request
+    await incrementLimit(req.user, videoId);
+
+    let updatedLimitUsage = null;
+    if (req.user && req.user.uid !== 'guest') {
+      const userDoc = await db.collection('users').doc(req.user.uid).get();
+      if (userDoc.exists) {
+        updatedLimitUsage = userDoc.data().limitUsage || null;
+      }
+    }
+
     res.json({
       status: 'success',
       message: 'Download registered.',
-      dlink: downloadLink
+      dlink: downloadLink,
+      limitUsage: updatedLimitUsage
     });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -818,6 +855,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
+    // Limit check
+    const limitCheck = await checkLimit(req.user, id);
+    if (!limitCheck.allowed) {
+      return res.status(403).json({ status: 'error', message: limitCheck.message });
+    }
+
     const docRef = db.collection('videos').doc(id);
     const doc = await docRef.get();
     if (!doc.exists) {

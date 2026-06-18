@@ -460,5 +460,25 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
   }
 });
 
+// 9. GET /api/users/settings
+// Fetch global system settings (free limit, ads, etc.)
+router.get('/settings', async (req, res) => {
+  try {
+    const doc = await db.collection('settings').doc('global').get();
+    const defaultSettings = {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+    const settings = doc.exists ? { ...defaultSettings, ...doc.data() } : defaultSettings;
+    res.json({ status: 'success', data: settings });
+  } catch (error) {
+    console.error('[Users API] Get settings error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to retrieve system settings.' });
+  }
+});
+
 module.exports = router;
 

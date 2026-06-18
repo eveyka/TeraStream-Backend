@@ -806,6 +806,45 @@ router.put('/video/:id', upload.single('thumbnail'), async (req, res) => {
   }
 });
 
+// 18. GET /api/admin/settings
+// Fetch global system settings (free limit, ads, etc.) for admin
+router.get('/settings', async (req, res) => {
+  try {
+    const doc = await db.collection('settings').doc('global').get();
+    const defaultSettings = {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+    const settings = doc.exists ? { ...defaultSettings, ...doc.data() } : defaultSettings;
+    res.json({ status: 'success', data: settings });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 19. PUT /api/admin/settings
+// Update global system settings
+router.put('/settings', async (req, res) => {
+  const { guestVideoLimit, userVideoLimit, limitResetDays, adsPercentage, freeAccessActive } = req.body;
+  try {
+    const updates = {
+      guestVideoLimit: parseInt(guestVideoLimit) ?? 5,
+      userVideoLimit: parseInt(userVideoLimit) ?? 100,
+      limitResetDays: parseFloat(limitResetDays) ?? 1,
+      adsPercentage: parseInt(adsPercentage) ?? 100,
+      freeAccessActive: freeAccessActive !== false,
+      updatedAt: new Date()
+    };
+    await db.collection('settings').doc('global').set(updates, { merge: true });
+    res.json({ status: 'success', message: 'Global system settings updated successfully.', data: updates });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // Export both the router and the cookie getters/helpers
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
