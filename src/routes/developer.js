@@ -26,12 +26,12 @@ const DEFAULT_DEV_PLANS = [
     price: 1599,
     validityDays: 30,
     requestLimit: 5000,
-    allowDownload: false,
+    allowDownload: true,
     features: [
       '5,000 API requests / month',
       'Uncapped streaming bandwidth',
-      'Only video URL parsing',
-      'Download link: Excluded',
+      'Video parsing & streaming',
+      'Download link: Included',
       'VLC, HTML5, Android embedding support'
     ]
   },
@@ -43,12 +43,12 @@ const DEFAULT_DEV_PLANS = [
     price: 11999,
     validityDays: 365,
     requestLimit: 60000,
-    allowDownload: false,
+    allowDownload: true,
     features: [
       '60,000 API requests / year',
       'Uncapped streaming bandwidth',
-      'Only video URL parsing',
-      'Download link: Excluded',
+      'Video parsing & streaming',
+      'Download link: Included',
       'VLC, HTML5, Android embedding support'
     ]
   }
@@ -237,7 +237,7 @@ router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
       requestUsed: 0,
       pricePaid: plan.price,
       expiresAt,
-      allowDownload: false,
+      allowDownload: plan.allowDownload !== false,
       orderId,
       paymentId,
       verifiedAt: new Date()

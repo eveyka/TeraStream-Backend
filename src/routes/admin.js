@@ -698,12 +698,12 @@ router.get('/developer-plans', async (req, res) => {
           price: 1599,
           validityDays: 30,
           requestLimit: 5000,
-          allowDownload: false,
+          allowDownload: true,
           features: [
             '5,000 API requests / month',
             'Uncapped streaming bandwidth',
-            'Only video URL parsing',
-            'Download link: Excluded',
+            'Video parsing & streaming',
+            'Download link: Included',
             'VLC, HTML5, Android embedding support'
           ]
         },
@@ -715,12 +715,12 @@ router.get('/developer-plans', async (req, res) => {
           price: 11999,
           validityDays: 365,
           requestLimit: 60000,
-          allowDownload: false,
+          allowDownload: true,
           features: [
             '60,000 API requests / year',
             'Uncapped streaming bandwidth',
-            'Only video URL parsing',
-            'Download link: Excluded',
+            'Video parsing & streaming',
+            'Download link: Included',
             'VLC, HTML5, Android embedding support'
           ]
         }
@@ -778,8 +778,8 @@ router.put('/developer-plans/:id', async (req, res) => {
       updates.features = [
         `${parsedLimit.toLocaleString()} API requests / ${suffix}`,
         'Uncapped streaming bandwidth',
-        'Only video URL parsing',
-        'Download link: Excluded',
+        'Video parsing & streaming',
+        'Download link: Included',
         'VLC, HTML5, Android embedding support'
       ];
     }
