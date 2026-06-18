@@ -943,7 +943,9 @@ router.get('/settings', async (req, res) => {
       userVideoLimit: 100,
       limitResetDays: 1,
       adsPercentage: 100,
-      freeAccessActive: true
+      freeAccessActive: true,
+      freeTrialEnabled: true,
+      freeTrialDuration: 10
     };
     const settings = doc.exists ? { ...defaultSettings, ...doc.data() } : defaultSettings;
     res.json({ status: 'success', data: settings });
@@ -955,7 +957,7 @@ router.get('/settings', async (req, res) => {
 // 19. PUT /api/admin/settings
 // Update global system settings
 router.put('/settings', async (req, res) => {
-  const { guestVideoLimit, userVideoLimit, limitResetDays, adsPercentage, freeAccessActive } = req.body;
+  const { guestVideoLimit, userVideoLimit, limitResetDays, adsPercentage, freeAccessActive, freeTrialEnabled, freeTrialDuration } = req.body;
   try {
     const updates = {
       guestVideoLimit: parseInt(guestVideoLimit) ?? 5,
@@ -963,6 +965,8 @@ router.put('/settings', async (req, res) => {
       limitResetDays: parseFloat(limitResetDays) ?? 1,
       adsPercentage: parseInt(adsPercentage) ?? 100,
       freeAccessActive: freeAccessActive !== false,
+      freeTrialEnabled: freeTrialEnabled !== false,
+      freeTrialDuration: parseInt(freeTrialDuration) ?? 10,
       updatedAt: new Date()
     };
     await db.collection('settings').doc('global').set(updates, { merge: true });

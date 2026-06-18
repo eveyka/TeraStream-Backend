@@ -470,7 +470,9 @@ router.get('/settings', async (req, res) => {
       userVideoLimit: 100,
       limitResetDays: 1,
       adsPercentage: 100,
-      freeAccessActive: true
+      freeAccessActive: true,
+      freeTrialEnabled: true,
+      freeTrialDuration: 10
     };
     const settings = doc.exists ? { ...defaultSettings, ...doc.data() } : defaultSettings;
     res.json({ status: 'success', data: settings });
