@@ -1007,10 +1007,10 @@ router.get('/search', checkAuth(false), async (req, res) => {
       list = list.slice(0, limitVal);
     } else {
       if (order === 'trending') {
-        // Query the last 200 videos to compute trending scores on recent uploads/adds
+        // Fetch top 500 videos by viewsCount to find actual trending content
         const snapshot = await db.collection('videos')
-          .orderBy('parsedAt', 'desc')
-          .limit(200)
+          .orderBy('viewsCount', 'desc')
+          .limit(500)
           .get();
 
         snapshot.forEach(doc => {
@@ -1020,15 +1020,29 @@ router.get('/search', checkAuth(false), async (req, res) => {
         // Filter hidden
         list = list.filter(v => v.status !== 'hidden');
 
-        // Compute trending scores
+        // Trending = views gained in a time window
+        // Videos added recently get a boost multiplier based on how recent they are
         const now = Date.now();
+        const DAY_MS = 24 * 60 * 60 * 1000;
+
         list.forEach(v => {
-          const ageHours = (now - getParsedAtMs(v.parsedAt)) / (3600 * 1000);
-          v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
+          const ageMs = now - getParsedAtMs(v.parsedAt);
+          const ageDays = ageMs / DAY_MS;
+          const views = v.viewsCount || 0;
+
+          // Time-window boost: videos within 7 days get 3x, 30 days get 2x, 90 days get 1.5x, older get 1x
+          let timeBoost = 1.0;
+          if (ageDays <= 7) timeBoost = 3.0;
+          else if (ageDays <= 30) timeBoost = 2.0;
+          else if (ageDays <= 90) timeBoost = 1.5;
+
+          // trendingScore = views * timeBoost (old videos with very high views can still trend)
+          v.trendingScore = views * timeBoost;
         });
 
         // Sort by trendingScore descending
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
+
 
         // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
