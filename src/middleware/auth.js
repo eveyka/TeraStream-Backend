@@ -54,6 +54,26 @@ function checkAuth(required = true) {
         userProfile.role = 'admin';
       }
 
+      // Automatically check and handle premium plan expiration
+      if (userProfile.role === 'premium' && userProfile.premiumPlan && userProfile.premiumPlan.expiresAt) {
+        const exp = userProfile.premiumPlan.expiresAt;
+        const expiresAt = typeof exp.toDate === 'function' 
+          ? exp.toDate() 
+          : (exp.seconds ? new Date(exp.seconds * 1000) : (exp._seconds ? new Date(exp._seconds * 1000) : new Date(exp)));
+        
+        if (!isNaN(expiresAt.getTime()) && expiresAt < new Date()) {
+          userProfile.role = 'user';
+          userProfile.premiumPlan.status = 'expired';
+          if (userDoc.exists) {
+            await db.collection('users').doc(uid).update({
+              role: 'user',
+              'premiumPlan.status': 'expired'
+            });
+            console.log(`[Auth Middleware] Premium expired for user ${uid}. Downgraded to user role.`);
+          }
+        }
+      }
+
       if (!userDoc.exists) {
         // Auto-save user record if not present
         await db.collection('users').doc(uid).set(userProfile);

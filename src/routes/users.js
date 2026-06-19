@@ -5,6 +5,21 @@ const crypto = require('crypto');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 
+// Helper to parse Firestore Timestamp / serialized Timestamp / string / Date objects
+const parseExpiryDate = (exp) => {
+  if (!exp) return new Date();
+  if (typeof exp.toDate === 'function') {
+    return exp.toDate();
+  }
+  if (exp.seconds) {
+    return new Date(exp.seconds * 1000);
+  }
+  if (exp._seconds) {
+    return new Date(exp._seconds * 1000);
+  }
+  return new Date(exp);
+};
+
 // 1. GET /api/users/profile
 // Get current user profile
 router.get('/profile', checkAuth(true), async (req, res) => {
@@ -97,9 +112,7 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
 
     let baseDate = new Date();
     if (req.user && req.user.role === 'premium' && req.user.premiumPlan && req.user.premiumPlan.expiresAt) {
-      const currentExpiry = req.user.premiumPlan.expiresAt._seconds 
-        ? new Date(req.user.premiumPlan.expiresAt._seconds * 1000) 
-        : new Date(req.user.premiumPlan.expiresAt);
+      const currentExpiry = parseExpiryDate(req.user.premiumPlan.expiresAt);
       
       if (!isNaN(currentExpiry.getTime()) && currentExpiry > baseDate) {
         baseDate = currentExpiry;
@@ -323,9 +336,7 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
 
     let baseDate = new Date();
     if (req.user && req.user.role === 'premium' && req.user.premiumPlan && req.user.premiumPlan.expiresAt) {
-      const currentExpiry = req.user.premiumPlan.expiresAt._seconds 
-        ? new Date(req.user.premiumPlan.expiresAt._seconds * 1000) 
-        : new Date(req.user.premiumPlan.expiresAt);
+      const currentExpiry = parseExpiryDate(req.user.premiumPlan.expiresAt);
       
       if (!isNaN(currentExpiry.getTime()) && currentExpiry > baseDate) {
         baseDate = currentExpiry;
@@ -420,8 +431,8 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
     let baseExpiry = new Date();
     if (userData.role === 'premium' && userData.premiumPlan && userData.premiumPlan.expiresAt) {
       const exp = userData.premiumPlan.expiresAt;
-      const expDate = exp._seconds ? new Date(exp._seconds * 1000) : new Date(exp);
-      if (expDate > baseExpiry) {
+      const expDate = parseExpiryDate(exp);
+      if (!isNaN(expDate.getTime()) && expDate > baseExpiry) {
         baseExpiry = expDate;
       }
     }
