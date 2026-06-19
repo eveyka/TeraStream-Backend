@@ -512,7 +512,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: 1,
+        viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 0,
         likesCount: 0,
         isFeatured: false,
@@ -654,7 +654,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: 0,
+        viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 1,
         likesCount: 0,
         isFeatured: false
