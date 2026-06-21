@@ -990,10 +990,13 @@ router.get('/search', checkAuth(false), async (req, res) => {
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
       } else if (order === 'forYou') {
         list.forEach(v => {
-          const featuredBoost = v.isFeatured ? 10000 : 0;
-          const titleFactor = (v.title || '').length * 0.5;
-          const viewsFactor = (v.viewsCount || 0) * 0.5;
-          v.forYouScore = featuredBoost + viewsFactor + titleFactor;
+          let hash = 0;
+          for (let i = 0; i < (v.id || '').length; i++) {
+             hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
+             hash |= 0;
+          }
+          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60));
+          v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
         list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
       } else {
@@ -1073,10 +1076,13 @@ router.get('/search', checkAuth(false), async (req, res) => {
 
         // Compute forYou scores
         list.forEach(v => {
-          const featuredBoost = v.isFeatured ? 10000 : 0;
-          const titleFactor = (v.title || '').length * 0.5;
-          const viewsFactor = (v.viewsCount || 0) * 0.5;
-          v.forYouScore = featuredBoost + viewsFactor + titleFactor;
+          let hash = 0;
+          for (let i = 0; i < (v.id || '').length; i++) {
+             hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
+             hash |= 0;
+          }
+          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60));
+          v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
 
         // Sort by forYouScore descending
