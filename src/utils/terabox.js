@@ -375,6 +375,40 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
 }
 
 /**
+ * Resolves the final download/play link using the custom Cloudflare Edge Proxy (Option 4).
+ * This runs entirely on the Cloudflare edge to bypass local server blocks and latency.
+ */
+async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
+  const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
+  const proxyResponse = await axios.get(proxyUrl, {
+    timeout: 5000,
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+  });
+
+  const data = proxyResponse.data;
+  if (!data) throw new Error("Custom Proxy response missing data.");
+  if (data.error) throw new Error(data.errmsg || "Unknown proxy error");
+
+  console.log(`[Parser] Successfully parsed using CUSTOM Edge Proxy!`);
+  return {
+    title: data.title || "Unknown Video.mp4",
+    size: data.size || "0 MB",
+    thumbnail: data.thumbnail || "",
+    dlink: data.dlink,
+    shortUrl: shorturl,
+    fs_id: data.fs_id || "",
+    jsToken: "",
+    logid: "",
+    shareid: data.shareid || "",
+    uk: data.uk || "",
+    sign: data.sign || "",
+    timestamp: data.timestamp || ""
+  };
+}
+
+/**
  * Parses a TeraBox share link and extracts metadata & download link.
  * Strategy:
  *   1. If STREAM_PROXY_URL configured → call CF Worker ?mode=resolve (edge IPs bypass blocks)
@@ -412,6 +446,23 @@ async function parseTeraBoxLink(shareUrl, ndus) {
   }
 
   // If we have cached metadata, try local resolve (Strategy 1 & 2) first, and fallback to Strategy 3 on error.
+  
+  // Strategy 1 (Option 4 Turbo): Use Custom Edge Proxy for SUPERFAST 1-step extraction
+  let proxyResolveError = null;
+  if (customProxy) {
+    try {
+      console.log(`[Parser] Strategy 1: Using Custom Edge Proxy for SUPERFAST resolution...`);
+      const result = await resolveWithCustomProxy(shorturl, ndus, customProxy);
+      // Cache for future requests
+      metadataCache.set(cacheKey, { data: result, expiry: Date.now() + 60 * 60 * 1000 });
+      return result;
+    } catch (err) {
+      console.warn(`[Parser] Custom Edge Proxy failed: ${err.message}. Falling back to local resolution...`);
+      proxyResolveError = err;
+    }
+  }
+
+  // Strategy 2: Local Server Extraction (Fallback)
   let localResolveError = null;
   if (metadata) {
     try {
