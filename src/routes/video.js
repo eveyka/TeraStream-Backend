@@ -109,13 +109,12 @@ async function parseWithCookieRotation(url, reqCookie = null) {
     return result;
   }
 
-  let lastError = null;
-  for (const cookieObj of activeCookies) {
+  const promises = activeCookies.map(async (cookieObj) => {
     try {
       console.log(`[Cookies] Attempting with cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
       const parsedData = await parseTeraBoxLink(url, cookieObj.value);
 
-      // Increment requestCount and successCount, reset failCount (run asynchronously in background)
+      // Increment requestCount and successCount, reset failCount (run asynchronously)
       const updates = {
         requestCount: (cookieObj.requestCount || 0) + 1,
         successCount: (cookieObj.successCount || 0) + 1,
@@ -126,14 +125,11 @@ async function parseWithCookieRotation(url, reqCookie = null) {
         console.error(`[Cookies] Failed to update success stats for ${cookieObj.name}:`, e.message);
       });
 
-      const result = { parsedData, activeCookie: cookieObj.value };
-      parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
-      return result;
+      return { parsedData, activeCookie: cookieObj.value };
     } catch (err) {
       console.error(`[Cookies] Cookie "${cookieObj.name}" failed: ${err.message}`);
-      lastError = err;
-
-      // Increment requestCount, unsuccessCount, and failCount in Firestore (run asynchronously in background)
+      
+      // Increment failCount in Firestore (run asynchronously)
       const newFailCount = (cookieObj.failCount || 0) + 1;
       const updates = {
         requestCount: (cookieObj.requestCount || 0) + 1,
@@ -148,10 +144,19 @@ async function parseWithCookieRotation(url, reqCookie = null) {
       db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
         console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
       });
-    }
-  }
 
-  throw lastError || new Error("All active cookies failed to resolve the TeraBox link.");
+      throw err; // Must throw to let Promise.any know this attempt failed
+    }
+  });
+
+  try {
+    // Run all cookies in PARALLEL. The fastest valid cookie will win and return immediately (Turbo Speed)
+    const result = await Promise.any(promises);
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
+    return result;
+  } catch (aggregateError) {
+    throw new Error("All active cookies failed to resolve the TeraBox link.");
+  }
 }
 
 // 1. POST /api/video/parse
