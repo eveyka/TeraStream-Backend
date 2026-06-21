@@ -4,6 +4,7 @@ const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const TeraboxUploader = require('terabox-upload-tool');
+const { getSystemNdusCookie } = require('./admin');
 
 // Ensure uploads directory exists
 const uploadDir = path.join(__dirname, '../../data/uploads');
@@ -21,6 +22,20 @@ const storage = multer.diskStorage({
   }
 });
 const upload = multer({ storage });
+
+// GET /api/upload/cookie
+// WARNING: This returns a working admin cookie to the client. Use with extreme caution.
+router.get('/cookie', async (req, res) => {
+  try {
+    const cookie = await getSystemNdusCookie();
+    if (!cookie) {
+      return res.status(404).json({ status: 'error', message: 'No active admin cookies available.' });
+    }
+    res.json({ status: 'success', data: cookie });
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
 
 // POST /api/upload/terabox
 router.post('/terabox', upload.single('video'), async (req, res) => {
