@@ -78,4 +78,46 @@ router.get('/tickets', checkAuth(true), async (req, res) => {
   }
 });
 
+// 3. PUT /api/support/tickets/:id/reply
+// Admin replies to a ticket
+router.put('/tickets/:id/reply', checkAuth(true), async (req, res) => {
+  const ticketId = req.params.id;
+  const { adminReply, status } = req.body; // status can be 'answered' or 'closed'
+
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ status: 'error', message: 'Forbidden. Admin access required.' });
+  }
+
+  if (!adminReply) {
+    return res.status(400).json({ status: 'error', message: 'Admin reply content is required.' });
+  }
+
+  try {
+    const ticketRef = db.collection('supportTickets').doc(ticketId);
+    const doc = await ticketRef.get();
+
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Ticket not found.' });
+    }
+
+    const updatedData = {
+      adminReply: adminReply.trim(),
+      status: status || 'answered',
+      repliedAt: new Date(),
+      repliedBy: req.user.username || 'System Admin'
+    };
+
+    await ticketRef.update(updatedData);
+
+    res.json({
+      status: 'success',
+      message: 'Ticket replied successfully.',
+      data: { ...doc.data(), ...updatedData }
+    });
+  } catch (error) {
+    console.error('[Support API] Reply error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to reply to ticket.' });
+  }
+});
+
 module.exports = router;
