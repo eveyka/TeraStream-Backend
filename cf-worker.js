@@ -15,7 +15,7 @@
 
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
-const FIRST_CHUNK_BYTES = 1.5 * 1024 * 1024;    // 1.5 MB — smaller first chunk for hyper speed playback start
+const FIRST_CHUNK_BYTES = 512 * 1024;           // 512 KB — ultra-small first chunk for hyper speed playback start
 const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 28800;                 // 8 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
