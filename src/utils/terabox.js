@@ -588,16 +588,19 @@ function buildThumbnailUrl(protocol, host, videoId) {
 
 /**
  * Strictly verifies if a TeraBox cookie is valid by making a direct query.
- * Retries up to 3 times as TeraBox APIs can sometimes randomly fail.
+ * Tests multiple random video links (up to 3) to avoid failing if a single link is deleted or flagged.
  */
-async function verifyTeraBoxCookie(ndus) {
+async function verifyTeraBoxCookie(ndus, testUrls = []) {
   const customProxy = process.env.STREAM_PROXY_URL || '';
-  const testShortUrl = "p8_fCfGOC0XVNK75HYroHQ"; // Correct shorturl without leading '1'
+  // Fallback to a few known urls if none provided
+  if (!testUrls || testUrls.length === 0) {
+    testUrls = ["p8_fCfGOC0XVNK75HYroHQ"]; 
+  }
   
   let lastError = null;
-  const maxRetries = 3;
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  for (let i = 0; i < testUrls.length; i++) {
+    const testShortUrl = testUrls[i];
     try {
       if (customProxy) {
         const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${testShortUrl}&ndus=${encodeURIComponent(ndus || '')}`;
@@ -610,6 +613,7 @@ async function verifyTeraBoxCookie(ndus) {
 
         const data = proxyResponse.data;
         if (data && data.error) {
+          // If the file is deleted (errno 31066) or another non-cookie error, try next video
           const errNo = data.errno || data.code || -1;
           const errMsg = data.errmsg || "Unknown proxy error";
           const error = new Error(`${errMsg} (code ${errNo})`);
@@ -639,15 +643,13 @@ async function verifyTeraBoxCookie(ndus) {
       }
     } catch (err) {
       lastError = err;
-      console.warn(`[Verify] Attempt ${attempt} failed for cookie. Error: ${err.message}`);
-      if (attempt < maxRetries) {
-        // Wait 1 second before retrying
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
+      console.warn(`[Verify] Failed for video ${testShortUrl}. Error: ${err.message}`);
+      // Wait 1 second before retrying with next video
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
   }
 
-  // If it failed 3 times, throw the last error
+  // If ALL videos failed, throw the last error (most likely the cookie is bad)
   throw lastError;
 }
 
