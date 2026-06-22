@@ -267,7 +267,11 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         thumbnail: finalThumbnailUrl,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
-        dlink: downloadLink
+        dlink: downloadLink,
+        duration: parsedData.duration || 0,
+        height: parsedData.height || 0,
+        width: parsedData.width || 0,
+        subtitles: parsedData.subtitles || []
       }
     });
   } catch (error) {
@@ -530,7 +534,7 @@ router.get('/stream', async (req, res) => {
 // 3. POST /api/video/play
 // Track video play count & history
 router.post('/play', checkAuth(false), async (req, res) => {
-  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail, duration, height, width, subtitles } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
@@ -567,7 +571,11 @@ router.post('/play', checkAuth(false), async (req, res) => {
         likesCount: 0,
         isFeatured: false,
         isNew: false,
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null,
+        duration: duration ? parseInt(duration) : 0,
+        height: height ? parseInt(height) : 0,
+        width: width ? parseInt(width) : 0,
+        subtitles: subtitles || []
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
@@ -667,7 +675,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
 // 4. POST /api/video/download
 // Track video download request
 router.post('/download', checkAuth(false), async (req, res) => {
-  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail, duration, height, width, subtitles } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
@@ -707,7 +715,11 @@ router.post('/download', checkAuth(false), async (req, res) => {
         viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 1,
         likesCount: 0,
-        isFeatured: false
+        isFeatured: false,
+        duration: duration ? parseInt(duration) : 0,
+        height: height ? parseInt(height) : 0,
+        width: width ? parseInt(width) : 0,
+        subtitles: subtitles || []
       };
       await videoRef.set(videoData);
       console.log(`[Video Download] Registered video ${videoId} in Firestore on download.`);
@@ -951,7 +963,11 @@ router.get('/details', checkAuth(false), async (req, res) => {
       uk: "",
       shareid: "",
       sign: "",
-      timestamp: ""
+      timestamp: "",
+      duration: videoData.duration || 0,
+      height: videoData.height || 0,
+      width: videoData.width || 0,
+      subtitles: videoData.subtitles || []
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
@@ -1244,9 +1260,10 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
       return res.status(404).send('#EXTM3U\n#ERROR: Video not found');
     }
 
+    const videoData = videoDoc.data();
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const masterPlaylist = generateMasterPlaylist(protocol, host, id);
+    const masterPlaylist = generateMasterPlaylist(protocol, host, id, videoData.height || 1080);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
     res.setHeader('Cache-Control', 'public, max-age=600'); // Cache master playlist for 10 min
