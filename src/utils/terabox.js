@@ -587,51 +587,68 @@ function buildThumbnailUrl(protocol, host, videoId) {
 }
 
 /**
- * Strictly verifies if a TeraBox cookie is valid by making a single direct query
- * without any fallbacks that might mask the error.
+ * Strictly verifies if a TeraBox cookie is valid by making a direct query.
+ * Retries up to 3 times as TeraBox APIs can sometimes randomly fail.
  */
 async function verifyTeraBoxCookie(ndus) {
   const customProxy = process.env.STREAM_PROXY_URL || '';
-  const testShortUrl = "1p8_fCfGOC0XVNK75HYroHQ";
+  const testShortUrl = "p8_fCfGOC0XVNK75HYroHQ"; // Correct shorturl without leading '1'
+  
+  let lastError = null;
+  const maxRetries = 3;
 
-  if (customProxy) {
-    const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${testShortUrl}&ndus=${encodeURIComponent(ndus || '')}`;
-    const proxyResponse = await axios.get(proxyUrl, {
-      timeout: 5000,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      if (customProxy) {
+        const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${testShortUrl}&ndus=${encodeURIComponent(ndus || '')}`;
+        const proxyResponse = await axios.get(proxyUrl, {
+          timeout: 8000,
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+          }
+        });
 
-    const data = proxyResponse.data;
-    if (data && data.error) {
-      const errNo = data.errno || data.code || -1;
-      const errMsg = data.errmsg || "Unknown proxy error";
-      const error = new Error(`${errMsg} (code ${errNo})`);
-      error.errno = errNo;
-      throw error;
-    }
-    return true; // Success
-  } else {
-    // If no custom proxy, do a direct local call
-    const listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20`;
-    const listRes = await axios.get(listUrl, {
-      timeout: 5000,
-      headers: { 
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", 
-        "Cookie": `ndus=${ndus}; lang=en;`, 
-        "Accept": "application/json" 
+        const data = proxyResponse.data;
+        if (data && data.error) {
+          const errNo = data.errno || data.code || -1;
+          const errMsg = data.errmsg || "Unknown proxy error";
+          const error = new Error(`${errMsg} (code ${errNo})`);
+          error.errno = errNo;
+          throw error;
+        }
+        return true; // Success!
+      } else {
+        // If no custom proxy, do a direct local call
+        const listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20`;
+        const listRes = await axios.get(listUrl, {
+          timeout: 8000,
+          headers: { 
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", 
+            "Cookie": `ndus=${ndus}; lang=en;`, 
+            "Accept": "application/json" 
+          }
+        });
+        
+        const errno = listRes.data.errno ?? listRes.data.code ?? -1;
+        if (errno !== 0) {
+          const error = new Error(`${listRes.data.errmsg} (code ${errno})`);
+          error.errno = errno;
+          throw error;
+        }
+        return true; // Success!
       }
-    });
-    
-    const errno = listRes.data.errno ?? listRes.data.code ?? -1;
-    if (errno !== 0) {
-      const error = new Error(`${listRes.data.errmsg} (code ${errno})`);
-      error.errno = errno;
-      throw error;
+    } catch (err) {
+      lastError = err;
+      console.warn(`[Verify] Attempt ${attempt} failed for cookie. Error: ${err.message}`);
+      if (attempt < maxRetries) {
+        // Wait 1 second before retrying
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      }
     }
-    return true;
   }
+
+  // If it failed 3 times, throw the last error
+  throw lastError;
 }
 
 module.exports = {
