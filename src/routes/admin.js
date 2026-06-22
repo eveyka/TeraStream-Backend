@@ -585,17 +585,17 @@ router.post('/cookies/:id/verify', async (req, res) => {
     const cookie = doc.data();
     const ndus = cookie.value;
     
-    // Test the cookie by parsing a known public video link using the exact same logic as playback
-    const { parseTeraBoxLink } = require('../utils/terabox');
-    const testShareUrl = "1p8_fCfGOC0XVNK75HYroHQ";
+    // Test the cookie strictly without fallbacks
+    const { verifyTeraBoxCookie } = require('../utils/terabox');
     
     try {
       // If this throws, the cookie is invalid or blocked
-      await parseTeraBoxLink(testShareUrl, ndus);
+      await verifyTeraBoxCookie(ndus);
     } catch (verifyError) {
       return res.status(400).json({ 
         status: 'error', 
-        message: `Verification failed: ${verifyError.message}` 
+        message: `Verification failed: ${verifyError.message}`,
+        errno: verifyError.errno || -1
       });
     }
 
