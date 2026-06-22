@@ -604,11 +604,22 @@ export default {
             if (videoId) {
               resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
             }
-            
-            const resolveRes = await fetch(resolveApiUrl);
-            const resolveData = await resolveRes.json();
-            
-            if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
+
+            let resolveData = null;
+            let resolveOk = false;
+            try {
+              const resolveRes = await fetch(resolveApiUrl, { signal: AbortSignal.timeout(25000) });
+              resolveData = await resolveRes.json().catch(() => ({}));
+              resolveOk = resolveRes.ok;
+            } catch (fetchErr) {
+              console.error("[Worker] resolve-internal network error:", fetchErr.message);
+              return new Response(
+                JSON.stringify({ error: true, errmsg: `Backend unreachable: ${fetchErr.message}` }),
+                { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "10" }) }
+              );
+            }
+
+            if (resolveOk && resolveData && resolveData.status === 'success' && resolveData.dlink) {
               dlink = resolveData.dlink;
               const resolvedCookie = resolveData.activeCookie;
               if (resolvedCookie) {
@@ -616,15 +627,21 @@ export default {
               }
               try {
                 await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: resolvedCookie }), {
-                  headers: { 
+                  headers: {
                     "Content-Type": "application/json",
-                    "Cache-Control": `public, max-age=${CACHE_TTL}` 
+                    "Cache-Control": `public, max-age=${CACHE_TTL}`
                   }
                 }));
                 console.log("[Worker Cache] Cached resolved link and cookie.");
               } catch (_) {}
             } else {
-              throw new Error(resolveData.message || "Failed to resolve raw URL via backend");
+              // Backend returned error — surface it cleanly instead of throwing 500
+              const errMsg = resolveData?.message || resolveData?.errmsg || "All cookies failed to resolve this video link";
+              console.error("[Worker] resolve-internal returned error:", errMsg);
+              return new Response(
+                JSON.stringify({ error: true, errmsg: errMsg }),
+                { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "15" }) }
+              );
             }
           }
         }
@@ -804,7 +821,10 @@ export default {
 
     } catch (err) {
       console.error("[Worker] Fatal:", err.message);
-      return new Response(`Error: ${err.message}`, { status: 500, headers: corsHeaders() });
+      return new Response(
+        JSON.stringify({ error: true, errmsg: err.message }),
+        { status: 500, headers: corsHeaders({ "Content-Type": "application/json" }) }
+      );
     }
   },
 };
