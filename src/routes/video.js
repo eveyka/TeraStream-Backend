@@ -74,7 +74,7 @@ setInterval(() => {
  * Resolves a TeraBox link using a rotation pool of active cookies.
  * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
  */
-async function parseWithCookieRotation(url, reqCookie = null, user = null) {
+async function parseWithCookieRotation(url, reqCookie = null, user = null, options = {}) {
   const cacheKey = `${url}_${reqCookie || ''}`;
   const cached = parseCache.get(cacheKey);
   if (cached && Date.now() < cached.expiry) {
@@ -118,7 +118,8 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null) {
   let primaryPool = [];
   let secondaryPool = [];
 
-  if (isPremium) {
+  if (options.isPaste) {
+    // For pasted URLs: 1st preference is Premium cookies for all users, fallback to Normal
     primaryPool = activeCookies.filter(c => c.cookieType === 'premium');
     secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
     if (primaryPool.length === 0) {
@@ -126,12 +127,17 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null) {
       secondaryPool = [];
     }
   } else {
-    primaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
-    secondaryPool = activeCookies.filter(c => c.cookieType === 'premium');
-    if (primaryPool.length === 0) {
-      primaryPool = secondaryPool;
-      secondaryPool = [];
+    // For already added videos (e.g. viral hub): Premium/Admin get strictly premium, normal get strictly normal
+    if (isPremium) {
+      primaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+    } else {
+      primaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
     }
+  }
+
+  if (primaryPool.length === 0) {
+    console.warn(`[Cookies] No active ${isPremium ? 'Premium' : 'Normal'} cookies found in Firestore.`);
+    throw new Error(`No active ${isPremium ? 'Premium' : 'Normal'} cookies available. Please contact administrator.`);
   }
 
   const executePool = async (pool, poolName) => {
@@ -180,23 +186,21 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null) {
   };
 
   try {
-    // Run the primary pool
-    const result = await executePool(primaryPool, isPremium ? 'Premium' : 'Normal');
+    const result = await executePool(primaryPool, options.isPaste ? 'Premium-Pref' : (isPremium ? 'Premium' : 'Normal'));
     parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
     return result;
   } catch (primaryError) {
-    console.warn(`[Cookies] Primary pool (${isPremium ? 'Premium' : 'Normal'}) failed. Attempting secondary pool fallback...`);
-    if (secondaryPool.length > 0) {
+    if (options.isPaste && secondaryPool.length > 0) {
       try {
-        const result = await executePool(secondaryPool, isPremium ? 'Normal' : 'Premium');
+        console.log('[Cookies] Premium preference pool failed. Attempting Normal pool fallback...');
+        const result = await executePool(secondaryPool, 'Normal-Fallback');
         parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
         return result;
       } catch (secondaryError) {
-        throw new Error("All active cookies (Primary and Secondary pools) failed to resolve the TeraBox link.");
+        throw new Error("All active cookies (Premium and Fallback pools) failed to resolve the TeraBox link.");
       }
-    } else {
-      throw new Error("All active cookies failed to resolve the TeraBox link and no secondary pool available.");
     }
+    throw new Error(`All active ${isPremium ? 'Premium' : 'Normal'} cookies failed to resolve the TeraBox link.`);
   }
 }
 
@@ -212,7 +216,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
 
   try {
-    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user);
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user, { isPaste: true });
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
@@ -928,7 +932,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const systemNdus = await selectActiveCookie(req.user);
+    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
     // Generate the stream proxy URL directly from the Raw URL
@@ -1185,7 +1189,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const systemNdus = await selectActiveCookie(req.user);
+    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
     list = list.map(v => ({
@@ -1269,7 +1273,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     }
 
     const videoData = videoDoc.data();
-    const systemNdus = await selectActiveCookie(req.user);
+    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
     // Check Firestore cache before resolving
@@ -1345,7 +1349,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       if (videoDoc.exists) {
         const videoData = videoDoc.data();
         
-        const systemNdus = await selectActiveCookie(req.user);
+        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
         const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         
         // Dynamically resolve fallback stream URL on-the-fly

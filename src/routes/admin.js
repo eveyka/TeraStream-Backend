@@ -26,7 +26,7 @@ async function getActiveCookies() {
 
 async function getSystemNdusCookie() {
   const cookies = await getActiveCookies();
-  const active = cookies.filter(c => c.status === 'active');
+  const active = cookies.filter(c => c.status === 'active' && (!c.cookieType || c.cookieType === 'normal'));
   if (active.length > 0) {
     const idx = Math.floor(Math.random() * active.length);
     return active[idx].value;
@@ -34,7 +34,7 @@ async function getSystemNdusCookie() {
   return '';
 }
 
-async function selectActiveCookie(user) {
+async function selectActiveCookie(user, options = {}) {
   const cookies = await getActiveCookies();
   const active = cookies.filter(c => c.status === 'active');
   
@@ -48,18 +48,20 @@ async function selectActiveCookie(user) {
   
   let targetCookies = [];
   
-  if (isPremium) {
+  if (options.isPaste) {
     targetCookies = active.filter(c => c.cookieType === 'premium');
     if (targetCookies.length === 0) {
       targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
     }
   } else {
-    targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
+    if (isPremium) {
+      targetCookies = active.filter(c => c.cookieType === 'premium');
+    } else {
+      targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
+    }
   }
   
-  if (targetCookies.length === 0) {
-    targetCookies = active;
-  }
+  if (targetCookies.length === 0) return '';
   
   const idx = Math.floor(Math.random() * targetCookies.length);
   return targetCookies[idx].value;
