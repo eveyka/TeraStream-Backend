@@ -585,34 +585,21 @@ router.post('/cookies/:id/verify', async (req, res) => {
     const cookie = doc.data();
     const ndus = cookie.value;
     
-    // Test the cookie by querying a known public shorturl via the worker proxy
-    const shorturl = "p8_fCfGOC0XVNK75HYroHQ";
-    const proxyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
+    // Test the cookie by parsing a known public video link using the exact same logic as playback
+    const { parseTeraBoxLink } = require('../utils/terabox');
+    const testShareUrl = "1p8_fCfGOC0XVNK75HYroHQ";
     
-    const axios = require('axios');
-    const proxyResponse = await axios.get(proxyUrl, {
-      timeout: 8000,
-      headers: {
-        "Cookie": `ndus=${ndus};`,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      }
-    });
-
-    const upstream = proxyResponse.data?.upstream || proxyResponse.data?.data;
-    if (!upstream) {
-      return res.status(400).json({ status: 'error', message: 'Invalid proxy response structure.' });
+    try {
+      // If this throws, the cookie is invalid or blocked
+      await parseTeraBoxLink(testShareUrl, ndus);
+    } catch (verifyError) {
+      return res.status(400).json({ 
+        status: 'error', 
+        message: `Verification failed: ${verifyError.message}` 
+      });
     }
 
-    const errno = upstream.errno ?? upstream.code ?? -1;
-    if (errno !== 0) {
-      let msg = `Verification failed: TeraBox returned code ${errno}`;
-      if (upstream.errmsg) {
-        msg = `Verification failed: ${upstream.errmsg} (code ${errno})`;
-      }
-      return res.status(400).json({ status: 'error', message: msg, errno });
-    }
-
-    // If verification succeeded (errno === 0), reset failCount and ensure status is active
+    // If verification succeeded, reset failCount and ensure status is active
     await docRef.update({
       status: 'active',
       failCount: 0,
