@@ -123,25 +123,40 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   let secondaryPool = [];
 
   if (options.isPaste) {
-    // For pasted URLs: 1st preference is Premium cookies for all users, fallback to Normal
-    primaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+    // ── URL se play (paste mode) ──────────────────────────────────────────────
+    // ALL users (logged-in or guest): 1st preference = Premium cookies rotation.
+    // If ALL premium cookies fail → fallback to Normal cookies.
+    primaryPool   = activeCookies.filter(c => c.cookieType === 'premium');
     secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
+
+    // If no premium cookies exist at all, promote normal as primary (no secondary)
     if (primaryPool.length === 0) {
-      primaryPool = secondaryPool;
+      primaryPool   = secondaryPool;
       secondaryPool = [];
     }
   } else {
-    // For already added videos (e.g. viral hub): Premium/Admin get strictly premium, normal get strictly normal
+    // ── Saved / Viral-section video ──────────────────────────────────────────
+    // Normal / Guest users  → 1st: Normal cookies → fallback: Premium cookies
+    // Premium / Admin users → 1st: Premium cookies → fallback: Normal cookies
     if (isPremium) {
-      primaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+      primaryPool   = activeCookies.filter(c => c.cookieType === 'premium');
+      secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
     } else {
-      primaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
+      primaryPool   = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
+      secondaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+    }
+
+    // If the preferred pool is empty, promote secondary to primary
+    if (primaryPool.length === 0) {
+      console.warn(`[Cookies] Primary ${isPremium ? 'Premium' : 'Normal'} pool is empty. Promoting fallback pool.`);
+      primaryPool   = secondaryPool;
+      secondaryPool = [];
     }
   }
 
   if (primaryPool.length === 0) {
-    console.warn(`[Cookies] No active ${isPremium ? 'Premium' : 'Normal'} cookies found in Firestore.`);
-    throw new Error(`No active ${isPremium ? 'Premium' : 'Normal'} cookies available. Please contact administrator.`);
+    console.warn(`[Cookies] No active cookies found in any pool.`);
+    throw new Error(`No active cookies available. Please contact administrator.`);
   }
 
   const executePool = async (pool, poolName) => {
@@ -198,22 +213,41 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return await Promise.any(promises);
   };
 
+  // ── Primary pool execution ─────────────────────────────────────────────────
+  const primaryLabel = options.isPaste
+    ? 'Premium-Pref'
+    : isPremium ? 'Premium' : 'Normal';
+
   try {
-    const result = await executePool(primaryPool, options.isPaste ? 'Premium-Pref' : (isPremium ? 'Premium' : 'Normal'));
+    const result = await executePool(primaryPool, primaryLabel);
     parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 });
     return result;
   } catch (primaryError) {
-    if (options.isPaste && secondaryPool.length > 0) {
+    // ── Fallback pool execution ──────────────────────────────────────────────
+    if (secondaryPool.length > 0) {
+      const fallbackLabel = options.isPaste
+        ? 'Normal-Fallback'
+        : isPremium ? 'Normal-Fallback' : 'Premium-Fallback';
+
+      const fallbackReason = options.isPaste
+        ? 'All Premium cookies failed for pasted URL.'
+        : isPremium
+          ? 'All Premium cookies failed for Premium user. Trying Normal pool...'
+          : 'All Normal cookies failed for Normal user. Trying Premium pool...';
+
+      console.warn(`[Cookies] ${fallbackReason}`);
       try {
-        console.log('[Cookies] Premium preference pool failed. Attempting Normal pool fallback...');
-        const result = await executePool(secondaryPool, 'Normal-Fallback');
+        const result = await executePool(secondaryPool, fallbackLabel);
         parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 });
         return result;
       } catch (secondaryError) {
-        throw new Error("All active cookies (Premium and Fallback pools) failed to resolve the TeraBox link.");
+        throw new Error(
+          `All active cookies (${primaryLabel} + ${fallbackLabel} pools) failed to resolve the TeraBox link.`
+        );
       }
     }
-    throw new Error(`All active ${isPremium ? 'Premium' : 'Normal'} cookies failed to resolve the TeraBox link.`);
+
+    throw new Error(`All active ${primaryLabel} cookies failed to resolve the TeraBox link.`);
   }
 }
 
