@@ -35,8 +35,34 @@ async function getSystemNdusCookie() {
 }
 
 async function selectActiveCookie(user) {
-  // All cookies are the same now. We rotate active ones.
-  return await getSystemNdusCookie();
+  const cookies = await getActiveCookies();
+  const active = cookies.filter(c => c.status === 'active');
+  
+  if (active.length === 0) return '';
+  
+  const isPremium = user && (
+    user.role === 'premium' || 
+    user.role === 'admin' || 
+    (user.premiumPlan && user.premiumPlan.status === 'active')
+  );
+  
+  let targetCookies = [];
+  
+  if (isPremium) {
+    targetCookies = active.filter(c => c.cookieType === 'premium');
+    if (targetCookies.length === 0) {
+      targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
+    }
+  } else {
+    targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
+  }
+  
+  if (targetCookies.length === 0) {
+    targetCookies = active;
+  }
+  
+  const idx = Math.floor(Math.random() * targetCookies.length);
+  return targetCookies[idx].value;
 }
 
 // Export getters and helpers so video.js can import and use them
@@ -500,7 +526,7 @@ router.get('/cookies', async (req, res) => {
 // 10. POST /api/admin/cookies
 // Add a new cookie
 router.post('/cookies', async (req, res) => {
-  const { name, value } = req.body;
+  const { name, value, cookieType } = req.body;
   if (!name || !name.trim() || !value || !value.trim()) {
     return res.status(400).json({ status: 'error', message: 'Name and Cookie Value are required.' });
   }
@@ -511,6 +537,7 @@ router.post('/cookies', async (req, res) => {
       id: cookieId,
       name: name.trim(),
       value: value.trim(),
+      cookieType: cookieType || 'normal', // 'normal' or 'premium'
       status: 'active',
       failCount: 0,
       requestCount: 0,
@@ -530,7 +557,7 @@ router.post('/cookies', async (req, res) => {
 // Update a cookie's details (or reactivate/fix it)
 router.put('/cookies/:id', async (req, res) => {
   const { id } = req.params;
-  const { name, value, status } = req.body;
+  const { name, value, status, cookieType } = req.body;
 
   try {
     const docRef = db.collection('cookies').doc(id);
@@ -541,6 +568,7 @@ router.put('/cookies/:id', async (req, res) => {
 
     const updates = { updatedAt: new Date() };
     if (name !== undefined) updates.name = name.trim();
+    if (cookieType !== undefined) updates.cookieType = cookieType;
     if (value !== undefined) {
       updates.value = value.trim();
       updates.failCount = 0;
