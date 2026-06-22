@@ -598,50 +598,79 @@ export default {
               ndus = cachedCookie;
             }
           } else {
-            // Call Vercel backend to resolve on-the-fly using Vercel's cookie rotation pool
-            const backendHost = "https://tera-stream-backend.vercel.app";
-            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
-            if (videoId) {
-              resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
-            }
-
-            let resolveData = null;
-            let resolveOk = false;
+            // ── STEP 1: Try direct CF-edge resolution first (bypasses Vercel/TeraBox IP blocks) ──
+            // CF edge IPs are not blocked by TeraBox; Vercel server IPs often are.
+            let edgeResolved = false;
             try {
-              const resolveRes = await fetch(resolveApiUrl, { signal: AbortSignal.timeout(25000) });
-              resolveData = await resolveRes.json().catch(() => ({}));
-              resolveOk = resolveRes.ok;
-            } catch (fetchErr) {
-              console.error("[Worker] resolve-internal network error:", fetchErr.message);
-              return new Response(
-                JSON.stringify({ error: true, errmsg: `Backend unreachable: ${fetchErr.message}` }),
-                { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "10" }) }
-              );
+              console.log("[Worker] Attempting direct CF edge resolution (bypass IP block)...");
+              const edgeResult = await resolveShareLink(shorturl, ndus);
+              if (!edgeResult.error && edgeResult.dlink) {
+                dlink = edgeResult.dlink;
+                edgeResolved = true;
+                console.log("[Worker] CF edge resolution SUCCESS. dlink obtained without Vercel.");
+                try {
+                  await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: ndus }), {
+                    headers: {
+                      "Content-Type": "application/json",
+                      "Cache-Control": `public, max-age=${CACHE_TTL}`
+                    }
+                  }));
+                  console.log("[Worker Cache] Cached CF-edge resolved link.");
+                } catch (_) {}
+              } else {
+                console.warn("[Worker] CF edge resolution failed:", edgeResult.errmsg, "— falling back to Vercel cookie pool...");
+              }
+            } catch (edgeErr) {
+              console.warn("[Worker] CF edge resolution error:", edgeErr.message, "— falling back to Vercel cookie pool...");
             }
 
-            if (resolveOk && resolveData && resolveData.status === 'success' && resolveData.dlink) {
-              dlink = resolveData.dlink;
-              const resolvedCookie = resolveData.activeCookie;
-              if (resolvedCookie) {
-                ndus = resolvedCookie;
+            // ── STEP 2: If CF-edge failed, fall back to Vercel resolve-internal (full cookie rotation pool) ──
+            if (!edgeResolved) {
+              const backendHost = "https://tera-stream-backend.vercel.app";
+              let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
+              if (videoId) {
+                resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
               }
+
+              let resolveData = null;
+              let resolveOk = false;
               try {
-                await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: resolvedCookie }), {
-                  headers: {
-                    "Content-Type": "application/json",
-                    "Cache-Control": `public, max-age=${CACHE_TTL}`
-                  }
-                }));
-                console.log("[Worker Cache] Cached resolved link and cookie.");
-              } catch (_) {}
-            } else {
-              // Backend returned error — surface it cleanly instead of throwing 500
-              const errMsg = resolveData?.message || resolveData?.errmsg || "All cookies failed to resolve this video link";
-              console.error("[Worker] resolve-internal returned error:", errMsg);
-              return new Response(
-                JSON.stringify({ error: true, errmsg: errMsg }),
-                { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "15" }) }
-              );
+                console.log("[Worker] Calling Vercel resolve-internal as fallback...");
+                const resolveRes = await fetch(resolveApiUrl, { signal: AbortSignal.timeout(25000) });
+                resolveData = await resolveRes.json().catch(() => ({}));
+                resolveOk = resolveRes.ok;
+              } catch (fetchErr) {
+                console.error("[Worker] resolve-internal network error:", fetchErr.message);
+                return new Response(
+                  JSON.stringify({ error: true, errmsg: `Backend unreachable: ${fetchErr.message}` }),
+                  { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "10" }) }
+                );
+              }
+
+              if (resolveOk && resolveData && resolveData.status === 'success' && resolveData.dlink) {
+                dlink = resolveData.dlink;
+                const resolvedCookie = resolveData.activeCookie;
+                if (resolvedCookie) {
+                  ndus = resolvedCookie;
+                }
+                try {
+                  await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: resolvedCookie }), {
+                    headers: {
+                      "Content-Type": "application/json",
+                      "Cache-Control": `public, max-age=${CACHE_TTL}`
+                    }
+                  }));
+                  console.log("[Worker Cache] Cached Vercel-resolved link.");
+                } catch (_) {}
+              } else {
+                // Both CF-edge and Vercel failed — all options exhausted
+                const errMsg = resolveData?.message || resolveData?.errmsg || "All resolution strategies failed for this video link";
+                console.error("[Worker] All resolution strategies exhausted. Final error:", errMsg);
+                return new Response(
+                  JSON.stringify({ error: true, errmsg: errMsg }),
+                  { status: 503, headers: corsHeaders({ "Content-Type": "application/json", "Retry-After": "30" }) }
+                );
+              }
             }
           }
         }
