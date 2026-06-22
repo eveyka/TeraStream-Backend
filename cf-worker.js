@@ -257,20 +257,68 @@ async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initi
 async function resolveShareLink(shorturl, ndus) {
   const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  const videoExts = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
+
+  const tryLegacyProxy = async () => {
+    console.log("[Worker] Attempting legacy proxy resolution for surl:", shorturl);
+    try {
+      const legacyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
+      const legacyRes = await fetch(legacyUrl, {
+        headers: {
+          "Cookie": `ndus=${ndus || ''};`,
+          "User-Agent": UA
+        }
+      });
+      const legacyData = await legacyRes.json();
+      const upstream = legacyData.upstream || legacyData.data;
+      if (upstream && upstream.errno === 0 && upstream.list && upstream.list.length > 0) {
+        const legacyFile = upstream.list.find(f => videoExts.some(e => (f.server_filename || "").toLowerCase().endsWith(e))) || upstream.list[0];
+        if (legacyFile.dlink) {
+          console.log("[Worker] Legacy proxy resolution success:", legacyFile.dlink);
+          return {
+            error: false,
+            title: legacyFile.server_filename,
+            size: legacyFile.size,
+            thumbnail: legacyFile.thumbs?.url3 || legacyFile.thumbs?.url2 || legacyFile.thumbs?.url1 || "",
+            dlink: legacyFile.dlink,
+            fs_id: String(legacyFile.fs_id || legacyFile.fid || ""),
+            shareid: String(upstream.shareid || upstream.share_id || ""),
+            uk: String(upstream.uk || ""),
+            sign: "",
+            timestamp: String(upstream.server_time || "")
+          };
+        }
+      }
+    } catch (err) {
+      console.error("[Worker] Legacy proxy resolution error:", err.message);
+    }
+    return null;
+  };
 
   // Step 1: Fetch the share page HTML from teraboxapp.com (works from CF edge)
   const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${shorturl}`;
-  const htmlRes = await fetch(sharePage, {
-    headers: {
-      "User-Agent": UA,
-      "Cookie": cookieStr,
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-    },
-    redirect: "follow"
-  });
+  let html = "";
+  try {
+    const htmlRes = await fetch(sharePage, {
+      headers: {
+        "User-Agent": UA,
+        "Cookie": cookieStr,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+      redirect: "follow"
+    });
+    html = await htmlRes.text();
+  } catch (htmlErr) {
+    console.warn("[Worker] Failed to fetch share page HTML:", htmlErr.message);
+  }
 
-  const html = await htmlRes.text();
+  // If HTML contains "need verify" JSON error or is empty, try legacy proxy directly
+  if (!html || html.includes("need verify") || html.includes("errno")) {
+    console.warn("[Worker] HTML blocked or need verify. Swapping to legacy proxy...");
+    const legacyResult = await tryLegacyProxy();
+    if (legacyResult) return legacyResult;
+  }
 
   // Extract jsToken
   let jsToken = "";
@@ -295,19 +343,26 @@ async function resolveShareLink(shorturl, ndus) {
   let listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
   if (jsToken) listUrl += `&web=1&channel=0&jsToken=${encodeURIComponent(jsToken)}`;
 
-  const listRes = await fetch(listUrl, {
-    headers: {
-      "User-Agent": UA,
-      "Cookie": cookieStr,
-      "Referer": sharePage,
-      "Accept": "application/json"
-    }
-  });
-  const listData = await listRes.json();
+  let listData = null;
+  try {
+    const listRes = await fetch(listUrl, {
+      headers: {
+        "User-Agent": UA,
+        "Cookie": cookieStr,
+        "Referer": sharePage,
+        "Accept": "application/json"
+      }
+    });
+    listData = await listRes.json();
+  } catch (listErr) {
+    console.warn("[Worker] Failed to fetch list data:", listErr.message);
+  }
 
-  const errno = listData.errno ?? listData.code ?? -1;
-  if (errno !== 0) {
-    return { error: true, errno, errmsg: listData.errmsg || "share list failed", data: listData };
+  if (!listData || (listData.errno ?? listData.code ?? -1) !== 0) {
+    console.warn("[Worker] List fetch failed or errno !== 0. Swapping to legacy proxy...");
+    const legacyResult = await tryLegacyProxy();
+    if (legacyResult) return legacyResult;
+    return { error: true, errno: listData?.errno ?? -1, errmsg: listData?.errmsg || "share list failed" };
   }
 
   const fileList = listData.list || [];
@@ -320,7 +375,6 @@ async function resolveShareLink(shorturl, ndus) {
   const tsVal   = String(listData.server_time || timestamp || "");
 
   // Find first video file
-  const videoExts = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
   let file = fileList.find(f => videoExts.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
   if (!file) file = fileList[0];
 
@@ -343,61 +397,58 @@ async function resolveShareLink(shorturl, ndus) {
   if (sign && shareid && ukVal && fid) {
     const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
 
-    const dlRes = await fetch(dlUrl, {
-      headers: {
-        "User-Agent": UA,
-        "Cookie": cookieStr,
-        "Referer": sharePage,
-        "Accept": "application/json"
-      },
-      redirect: "manual"
-    });
+    try {
+      const dlRes = await fetch(dlUrl, {
+        headers: {
+          "User-Agent": UA,
+          "Cookie": cookieStr,
+          "Referer": sharePage,
+          "Accept": "application/json"
+        },
+        redirect: "manual"
+      });
 
-    if (dlRes.status >= 300 && dlRes.status < 400) {
-      // Got a redirect — that IS the dlink!
-      const dlink = dlRes.headers.get("location") || "";
-      return {
-        error: false,
-        title: file.server_filename,
-        size: file.size,
-        thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
-        dlink,
-        fs_id: fid,
-        shareid, uk: ukVal, sign, timestamp: tsVal
-      };
+      if (dlRes.status >= 300 && dlRes.status < 400) {
+        // Got a redirect — check if it is a real file link or another api redirect
+        const dlink = dlRes.headers.get("location") || "";
+        if (dlink && !dlink.includes("/share/download")) {
+          return {
+            error: false,
+            title: file.server_filename,
+            size: file.size,
+            thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+            dlink,
+            fs_id: fid,
+            shareid, uk: ukVal, sign, timestamp: tsVal
+          };
+        }
+        console.warn("[Worker] Redirected to another share/download API URL instead of direct link. Trying legacy proxy...");
+      } else {
+        const dlData = await dlRes.json().catch(() => ({}));
+        const dlErrno = dlData.errno ?? dlData.code ?? -1;
+
+        if (dlErrno === 0 && dlData.dlink && !dlData.dlink.includes("/share/download")) {
+          return {
+            error: false,
+            title: file.server_filename,
+            size: file.size,
+            thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+            dlink: dlData.dlink,
+            fs_id: fid,
+            shareid, uk: ukVal, sign, timestamp: tsVal
+          };
+        }
+      }
+    } catch (dlErr) {
+      console.warn("[Worker] Direct download resolution error:", dlErr.message);
     }
-
-    const dlData = await dlRes.json().catch(() => ({}));
-    const dlErrno = dlData.errno ?? dlData.code ?? -1;
-
-    if (dlErrno === 0 && dlData.dlink) {
-      return {
-        error: false,
-        title: file.server_filename,
-        size: file.size,
-        thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
-        dlink: dlData.dlink,
-        fs_id: fid,
-        shareid, uk: ukVal, sign, timestamp: tsVal
-      };
-    }
-
-    // Download failed — return metadata without dlink for fallback handling
-    return {
-      error: true,
-      errno: dlErrno,
-      errmsg: dlData.errmsg || "share/download failed",
-      details: dlData,
-      // Still return file metadata for other uses
-      title: file.server_filename,
-      size: file.size,
-      thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
-      fs_id: fid,
-      shareid, uk: ukVal, sign, timestamp: tsVal
-    };
   }
 
-  return { error: true, errno: -2, errmsg: "Missing sign/shareid/uk/fid to get dlink" };
+  // Fallback to legacy proxy if direct resolution fails
+  const legacyResult = await tryLegacyProxy();
+  if (legacyResult) return legacyResult;
+
+  return { error: true, errno: -2, errmsg: "All resolution methods failed (direct + legacy proxy)" };
 }
 
 // ─── Main Handler ──────────────────────────────────────────────────────────────
@@ -474,13 +525,18 @@ export default {
 
         if (dlRes.status >= 300 && dlRes.status < 400) {
           const dlink = dlRes.headers.get("location") || "";
-          return new Response(JSON.stringify({ error: false, dlink }), {
+          if (dlink && !dlink.includes("/share/download")) {
+            return new Response(JSON.stringify({ error: false, dlink }), {
+              headers: corsHeaders({ "Content-Type": "application/json" })
+            });
+          }
+          return new Response(JSON.stringify({ error: true, errmsg: "Redirected to share/download api endpoint instead of direct link" }), {
             headers: corsHeaders({ "Content-Type": "application/json" })
           });
         }
 
         const dlData = await dlRes.json().catch(() => ({}));
-        if (dlData.errno === 0 && dlData.dlink) {
+        if (dlData.errno === 0 && dlData.dlink && !dlData.dlink.includes("/share/download")) {
           return new Response(JSON.stringify({ error: false, dlink: dlData.dlink }), {
             headers: corsHeaders({ "Content-Type": "application/json" })
           });
