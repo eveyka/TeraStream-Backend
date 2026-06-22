@@ -6,7 +6,7 @@ const https = require('https');
 const http = require('http');
 const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl, encryptStreamToken } = require('../utils/terabox');
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
-const { db } = require('../config/firebase');
+const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
@@ -166,10 +166,10 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         console.log(`[Cookies] Attempting with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
         const parsedData = await parseTeraBoxLink(url, cookieObj.value);
 
-        // Increment requestCount and successCount, reset failCount (run asynchronously)
+        // Increment requestCount and successCount atomically, reset failCount
         const updates = {
-          requestCount: (cookieObj.requestCount || 0) + 1,
-          successCount: (cookieObj.successCount || 0) + 1,
+          requestCount: admin.firestore.FieldValue.increment(1),
+          successCount: admin.firestore.FieldValue.increment(1),
           failCount: 0,
           updatedAt: new Date()
         };
@@ -190,11 +190,22 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
                              errMsg.includes('-6') || 
                              errMsg.includes('-9');
 
-        // Increment failCount in Firestore (run asynchronously)
-        const newFailCount = (cookieObj.failCount || 0) + 1;
+        // Fetch fresh failCount from db to prevent race conditions with reset stats
+        let freshFailCount = 0;
+        try {
+          const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
+          if (freshDoc.exists) {
+            freshFailCount = freshDoc.data().failCount || 0;
+          }
+        } catch (readErr) {
+          console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
+          freshFailCount = cookieObj.failCount || 0;
+        }
+
+        const newFailCount = freshFailCount + 1;
         const updates = {
-          requestCount: (cookieObj.requestCount || 0) + 1,
-          unsuccessCount: (cookieObj.unsuccessCount || 0) + 1,
+          requestCount: admin.firestore.FieldValue.increment(1),
+          unsuccessCount: admin.firestore.FieldValue.increment(1),
           failCount: newFailCount,
           updatedAt: new Date()
         };

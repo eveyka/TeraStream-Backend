@@ -119,6 +119,24 @@ if (isMock) {
 
   // Build a fluent mock firestore implementation
   const createMockDb = () => {
+    const processFieldValue = (currentData, updates) => {
+      const result = { ...currentData };
+      for (const [key, value] of Object.entries(updates)) {
+        if (value && value instanceof admin.firestore.FieldValue) {
+          const type = value.constructor.name;
+          if (type === 'NumericIncrementTransform') {
+            const operand = typeof value.operand === 'number' ? value.operand : 0;
+            result[key] = (result[key] || 0) + operand;
+          } else if (type === 'DeleteTransform') {
+            delete result[key];
+          }
+        } else {
+          result[key] = value;
+        }
+      }
+      return result;
+    };
+
     const makeQueryObj = (collectionName, filters = [], orders = [], limitCount = null) => {
       const runQuery = () => {
         let items = readMockCollection(collectionName);
@@ -204,7 +222,7 @@ if (isMock) {
                 const idx = list.findIndex(item => (item.id === id || item.uid === id));
                 const currentData = idx !== -1 ? list[idx] : {};
                 
-                let mergedData = { ...currentData, ...data };
+                let mergedData = processFieldValue(currentData, data);
                 if (id) {
                   if (name === 'users') mergedData.uid = id;
                   else mergedData.id = id;
@@ -222,7 +240,7 @@ if (isMock) {
                 const list = readMockCollection(name);
                 const idx = list.findIndex(item => (item.id === id || item.uid === id));
                 if (idx === -1) throw new Error(`Document ${id} not found in ${name}`);
-                list[idx] = { ...list[idx], ...data };
+                list[idx] = processFieldValue(list[idx], data);
                 writeMockCollection(name, list);
                 return { writeTime: new Date() };
               },
