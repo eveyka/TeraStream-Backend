@@ -582,6 +582,13 @@ router.put('/cookies/:id', async (req, res) => {
       }
     }
 
+    if (req.body.resetStats === true) {
+      updates.requestCount = 0;
+      updates.successCount = 0;
+      updates.unsuccessCount = 0;
+      updates.failCount = 0;
+    }
+
     await docRef.update(updates);
     res.json({ status: 'success', message: 'Cookie updated successfully.' });
   } catch (error) {
