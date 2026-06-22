@@ -17,7 +17,7 @@
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 512 * 1024;           // 512 KB — ultra-small first chunk for hyper speed playback start
 const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
-const CACHE_TTL         = 28800;                 // 8 hours (TeraBox link validity)
+const CACHE_TTL         = 12600;                 // 3.5 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -536,6 +536,42 @@ export default {
       let dlink = decrypted.dlink;
       let ndus = decrypted.ndus;
       const rawUrl = decrypted.rawUrl;
+      const videoId = decrypted.videoId;
+
+      // Helper function to force re-resolve the raw URL on the Vercel backend
+      const forceResolveRawUrl = async () => {
+        if (!rawUrl) throw new Error("No rawUrl available to re-resolve");
+        console.log("[Worker] Force re-resolving raw URL:", rawUrl);
+        const backendHost = "https://tera-stream-backend.vercel.app";
+        let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}&forceRefresh=true`;
+        if (videoId) {
+          resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
+        }
+        
+        const resolveRes = await fetch(resolveApiUrl);
+        const resolveData = await resolveRes.json();
+        if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
+          // Update Cloudflare cache with new resolved link
+          const shorturl = extractShortUrl(rawUrl);
+          if (shorturl) {
+            const cacheKeyStr = `https://resolved-link-cache.local/${shorturl}`;
+            const cacheKey = new Request(cacheKeyStr);
+            const cache = caches.default;
+            try {
+              await cache.put(cacheKey, new Response(JSON.stringify({ dlink: resolveData.dlink, activeCookie: resolveData.activeCookie }), {
+                headers: { 
+                  "Content-Type": "application/json",
+                  "Cache-Control": `public, max-age=${CACHE_TTL}`
+                }
+              }));
+              console.log("[Worker Cache] Updated cache with fresh link.");
+            } catch (_) {}
+          }
+          return { dlink: resolveData.dlink, ndus: resolveData.activeCookie || ndus };
+        } else {
+          throw new Error(resolveData.message || "Failed to force resolve raw URL via backend");
+        }
+      };
 
       if (!dlink && rawUrl) {
         const shorturl = extractShortUrl(rawUrl);
@@ -564,7 +600,10 @@ export default {
           } else {
             // Call Vercel backend to resolve on-the-fly using Vercel's cookie rotation pool
             const backendHost = "https://tera-stream-backend.vercel.app";
-            const resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
+            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
+            if (videoId) {
+              resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
+            }
             
             const resolveRes = await fetch(resolveApiUrl);
             const resolveData = await resolveRes.json();
@@ -579,7 +618,7 @@ export default {
                 await cache.put(cacheKey, new Response(JSON.stringify({ dlink, activeCookie: resolvedCookie }), {
                   headers: { 
                     "Content-Type": "application/json",
-                    "Cache-Control": "public, max-age=7200" 
+                    "Cache-Control": `public, max-age=${CACHE_TTL}` 
                   }
                 }));
                 console.log("[Worker Cache] Cached resolved link and cookie.");
@@ -622,7 +661,23 @@ export default {
             }
           } catch (_) {}
 
-          const { response, finalUrl } = await resolveUrl(targetUrl, teraH);
+          let { response, finalUrl } = await resolveUrl(targetUrl, teraH);
+          
+          if (response && response.status >= 400 && rawUrl) {
+            console.warn(`[Worker] Probe request returned status ${response.status}. Retrying with fresh link...`);
+            try {
+              const fresh = await forceResolveRawUrl();
+              dlink = fresh.dlink;
+              ndus = fresh.ndus;
+              teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+              const retryRes = await resolveUrl(dlink, teraH);
+              response = retryRes.response;
+              finalUrl = retryRes.finalUrl;
+            } catch (retryErr) {
+              console.error("[Worker] Probe fallback retry failed:", retryErr.message);
+            }
+          }
+
           const rh = new Headers(response.headers);
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
           rh.delete("content-disposition");
@@ -631,8 +686,27 @@ export default {
         }
 
         // Large seek → resolve final URL and size from cache or redirects
-        const { finalUrl, totalSize } = await getMetadataWithCache(dlink, teraH);
+        let metadata;
+        try {
+          metadata = await getMetadataWithCache(dlink, teraH);
+        } catch (metaErr) {
+          if (rawUrl) {
+            console.warn(`[Worker] Metadata resolution failed: ${metaErr.message}. Retrying with fresh link...`);
+            try {
+              const fresh = await forceResolveRawUrl();
+              dlink = fresh.dlink;
+              ndus = fresh.ndus;
+              teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+              metadata = await getMetadataWithCache(dlink, teraH);
+            } catch (retryErr) {
+              throw metaErr;
+            }
+          } else {
+            throw metaErr;
+          }
+        }
 
+        let { finalUrl, totalSize } = metadata;
         const seekEnd  = seekEndRaw !== null ? seekEndRaw : (totalSize > 0 ? totalSize - 1 : seekStart + FIRST_CHUNK_BYTES);
         const seekSize = seekEnd - seekStart + 1;
 
@@ -649,7 +723,23 @@ export default {
 
         // Fallback: small seek, direct pass-through using pre-resolved URL (avoids redirect latency)
         teraH.set("Range", clientRange);
-        const sr = await fetch(finalUrl, { headers: teraH });
+        let sr = await fetch(finalUrl, { headers: teraH });
+        
+        if (sr.status >= 400 && rawUrl) {
+          console.warn(`[Worker] Small seek request returned status ${sr.status}. Retrying with fresh link...`);
+          try {
+            const fresh = await forceResolveRawUrl();
+            dlink = fresh.dlink;
+            ndus = fresh.ndus;
+            teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+            const retryMeta = await getMetadataWithCache(dlink, teraH);
+            finalUrl = retryMeta.finalUrl;
+            sr = await fetch(finalUrl, { headers: teraH });
+          } catch (retryErr) {
+            console.error("[Worker] Small seek fallback retry failed:", retryErr.message);
+          }
+        }
+
         const srh = new Headers(sr.headers);
         Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
         srh.delete("content-disposition");
@@ -661,7 +751,24 @@ export default {
       // Step 1: Resolve redirects + get first chunk + total size — all in one request!
       const initH = new Headers(teraH);
       initH.set("Range", `bytes=0-${FIRST_CHUNK_BYTES - 1}`);
-      const { response: initRes, finalUrl } = await resolveUrl(dlink, initH);
+      let { response: initRes, finalUrl } = await resolveUrl(dlink, initH);
+
+      // Check if expired / forbidden
+      if (initRes && initRes.status >= 400 && rawUrl) {
+        console.warn(`[Worker] Initial request returned status ${initRes.status}. Retrying with fresh link...`);
+        try {
+          const fresh = await forceResolveRawUrl();
+          dlink = fresh.dlink;
+          ndus = fresh.ndus;
+          teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+          initH.set("Cookie", `ndus=${ndus}; lang=en;`);
+          const retryRes = await resolveUrl(dlink, initH);
+          initRes = retryRes.response;
+          finalUrl = retryRes.finalUrl;
+        } catch (retryErr) {
+          console.error("[Worker] Fallback retry failed:", retryErr.message);
+        }
+      }
 
       let totalSize = 0;
       const initCR = initRes.headers.get("content-range");

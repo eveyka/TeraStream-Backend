@@ -552,7 +552,7 @@ function decryptStreamToken(token) {
 /**
  * Builds a secure streaming proxy URL. Supports both direct dlinks and raw share URLs.
  */
-function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title) {
+function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId = null, rawUrl = null) {
   const cleanUrl = dlinkOrRawUrl ? dlinkOrRawUrl.trim().replace(/[\r\n\t]/g, '') : '';
   const isRaw = cleanUrl && (
     cleanUrl.includes('/s/') || 
@@ -560,10 +560,21 @@ function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title) {
     cleanUrl.includes('sharing/link') || 
     (!cleanUrl.includes('/') && !cleanUrl.includes('://'))
   );
-  const tokenPayload = isRaw
-    ? JSON.stringify({ rawUrl: cleanUrl, ndus })
-    : JSON.stringify({ dlink: cleanUrl, ndus });
 
+  const payloadObj = {};
+  if (isRaw) {
+    payloadObj.rawUrl = cleanUrl;
+  } else {
+    payloadObj.dlink = cleanUrl;
+    if (rawUrl) {
+      payloadObj.rawUrl = rawUrl.trim().replace(/[\r\n\t]/g, '');
+    }
+  }
+
+  if (ndus) payloadObj.ndus = ndus;
+  if (videoId) payloadObj.videoId = videoId;
+
+  const tokenPayload = JSON.stringify(payloadObj);
   const token = encryptStreamToken(tokenPayload);
   const cleanTitle = (title || 'video.mp4')
     .replace(/[^\w\s\-\.]/g, '') // remove special chars
