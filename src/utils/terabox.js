@@ -220,19 +220,6 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
   const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
   const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
 
-  // Locate subtitle files in the shared file list
-  const subtitleExtensions = [".srt", ".vtt", ".ass", ".sub"];
-  const subtitleFiles = fileList.filter(f => 
-    subtitleExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e))
-  );
-
-  const subtitles = subtitleFiles.map(sub => ({
-    name: sub.server_filename || "Subtitle",
-    fs_id: String(sub.fs_id || sub.fid || ""),
-    size: parseInt(sub.size || "0"),
-    dlink: sub.dlink || null
-  }));
-
   return {
     title: file.server_filename || "Unknown Video.mp4",
     size: sizeText,
@@ -245,11 +232,7 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
     uk: ukVal,
     sign,
     timestamp: tsVal,
-    file_dlink: file.dlink || null,
-    duration: file.duration ? parseInt(file.duration) : 0,
-    width: file.width ? parseInt(file.width) : 0,
-    height: file.height ? parseInt(file.height) : 0,
-    subtitles: subtitles
+    file_dlink: file.dlink || null
   };
 }
 
@@ -387,11 +370,7 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
     shareid: String(shareidVal),
     uk: String(ukVal2),
     sign: "",
-    timestamp: String(timeVal),
-    duration: file.duration ? parseInt(file.duration) : 0,
-    width: file.width ? parseInt(file.width) : 0,
-    height: file.height ? parseInt(file.height) : 0,
-    subtitles: []
+    timestamp: String(timeVal)
   };
 }
 
@@ -425,11 +404,7 @@ async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
     shareid: data.shareid || "",
     uk: data.uk || "",
     sign: data.sign || "",
-    timestamp: data.timestamp || "",
-    duration: data.duration ? parseInt(data.duration) : 0,
-    width: data.width ? parseInt(data.width) : 0,
-    height: data.height ? parseInt(data.height) : 0,
-    subtitles: data.subtitles || []
+    timestamp: data.timestamp || ""
   };
 }
 

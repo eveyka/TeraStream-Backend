@@ -267,11 +267,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         thumbnail: finalThumbnailUrl,
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
-        dlink: downloadLink,
-        duration: parsedData.duration || 0,
-        height: parsedData.height || 0,
-        width: parsedData.width || 0,
-        subtitles: parsedData.subtitles || []
+        dlink: downloadLink
       }
     });
   } catch (error) {
@@ -534,7 +530,7 @@ router.get('/stream', async (req, res) => {
 // 3. POST /api/video/play
 // Track video play count & history
 router.post('/play', checkAuth(false), async (req, res) => {
-  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail, duration, height, width, subtitles } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
@@ -571,11 +567,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
         likesCount: 0,
         isFeatured: false,
         isNew: false,
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null,
-        duration: duration ? parseInt(duration) : 0,
-        height: height ? parseInt(height) : 0,
-        width: width ? parseInt(width) : 0,
-        subtitles: subtitles || []
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
@@ -600,20 +592,6 @@ router.post('/play', checkAuth(false), async (req, res) => {
       
       if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
         updates.thumbnail = thumbnail;
-      }
-
-      // Auto-heal missing metadata for older cached videos on-the-fly
-      if (height && !videoData.height) {
-        updates.height = parseInt(height);
-      }
-      if (width && !videoData.width) {
-        updates.width = parseInt(width);
-      }
-      if (duration && !videoData.duration) {
-        updates.duration = parseInt(duration);
-      }
-      if (subtitles && (!videoData.subtitles || videoData.subtitles.length === 0)) {
-        updates.subtitles = subtitles;
       }
 
       // Check if it's eligible for a coin reward
@@ -689,7 +667,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
 // 4. POST /api/video/download
 // Track video download request
 router.post('/download', checkAuth(false), async (req, res) => {
-  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail, duration, height, width, subtitles } = req.body;
+  const { videoId, title, size, rawUrl, shortUrl, fs_id, thumbnail } = req.body;
   if (!videoId) return res.status(400).json({ status: 'error', message: 'videoId is required' });
 
   try {
@@ -729,11 +707,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
         viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 1,
         likesCount: 0,
-        isFeatured: false,
-        duration: duration ? parseInt(duration) : 0,
-        height: height ? parseInt(height) : 0,
-        width: width ? parseInt(width) : 0,
-        subtitles: subtitles || []
+        isFeatured: false
       };
       await videoRef.set(videoData);
       console.log(`[Video Download] Registered video ${videoId} in Firestore on download.`);
@@ -977,11 +951,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       uk: "",
       shareid: "",
       sign: "",
-      timestamp: "",
-      duration: videoData.duration || 0,
-      height: videoData.height || 0,
-      width: videoData.width || 0,
-      subtitles: videoData.subtitles || []
+      timestamp: ""
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
@@ -1274,10 +1244,9 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
       return res.status(404).send('#EXTM3U\n#ERROR: Video not found');
     }
 
-    const videoData = videoDoc.data();
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const masterPlaylist = generateMasterPlaylist(protocol, host, id, videoData.height || 1080);
+    const masterPlaylist = generateMasterPlaylist(protocol, host, id);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
     res.setHeader('Cache-Control', 'public, max-age=600'); // Cache master playlist for 10 min
@@ -1339,8 +1308,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       };
     } else {
       console.log(`[HLS Playlist] Cache miss or custom cookie. Resolving fresh link...`);
-      const customCookie = req.headers['x-terabox-cookie'] || null;
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
       freshParsed = resolved.parsedData;
       activeCookie = resolved.activeCookie;
 
@@ -1372,18 +1340,8 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     res.send(rewrittenPlaylist);
   } catch (error) {
     console.error(`[HLS Playlist] Error fetching quality ${quality}:`, error.message);
-
-    // If requested quality is not 360p, redirect to 360p as the primary HLS fallback
-    if (quality !== 'M3U8_AUTO_360') {
-      const host = req.get('host');
-      const protocol = getProtocol(req);
-      const redirectUrl = `${protocol}://${host}/api/video/hls/playlist?id=${id}&quality=M3U8_AUTO_360`;
-      console.warn(`[HLS Playlist] Quality ${quality} failed for video ${id}. Redirecting to 360p HLS fallback playlist: ${redirectUrl}`);
-      return res.redirect(302, redirectUrl);
-    }
-
-    // If 360p itself fails, redirect the player to the progressive fallback stream
-    console.warn(`[HLS Playlist] 360p sub-playlist failed. Redirecting to progressive fallback for video ${id}`);
+    // If signature has expired or fetching failed, redirect the player to the progressive fallback stream
+    console.warn(`[HLS Playlist] Redirecting to progressive fallback for video ${id}`);
     
     try {
       const docRef = db.collection('videos').doc(id);
@@ -1391,10 +1349,11 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       if (videoDoc.exists) {
         const videoData = videoDoc.data();
         
-        const customCookie = req.headers['x-terabox-cookie'] || null;
+        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         
         // Dynamically resolve fallback stream URL on-the-fly
-        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
 
         const host = req.get('host');
         const protocol = getProtocol(req);
