@@ -198,9 +198,9 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
           failCount: newFailCount,
           updatedAt: new Date()
         };
-        if (isCookieDead || newFailCount >= 10) {
+        if (newFailCount >= 10) {
           updates.status = 'expired';
-          console.log(`[Cookies] Cookie "${cookieObj.name}" failed with session/verification error or reached 10 failures. Moving to expired.`);
+          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
         }
         db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
           console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
