@@ -166,6 +166,15 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
       } catch (err) {
         console.error(`[Cookies] ${poolName} cookie "${cookieObj.name}" failed: ${err.message}`);
         
+        const errMsg = err.message.toLowerCase();
+        const isCookieDead = errMsg.includes('need verify') || 
+                             errMsg.includes('session expired') || 
+                             errMsg.includes('400310') || 
+                             errMsg.includes('4000020') || 
+                             errMsg.includes('460020') || 
+                             errMsg.includes('-6') || 
+                             errMsg.includes('-9');
+
         // Increment failCount in Firestore (run asynchronously)
         const newFailCount = (cookieObj.failCount || 0) + 1;
         const updates = {
@@ -174,9 +183,9 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
           failCount: newFailCount,
           updatedAt: new Date()
         };
-        if (newFailCount >= 10) {
+        if (isCookieDead || newFailCount >= 10) {
           updates.status = 'expired';
-          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 failures. Moving to expired.`);
+          console.log(`[Cookies] Cookie "${cookieObj.name}" failed with session/verification error or reached 10 failures. Moving to expired.`);
         }
         db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
           console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
