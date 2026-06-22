@@ -587,70 +587,44 @@ function buildThumbnailUrl(protocol, host, videoId) {
 }
 
 /**
- * Strictly verifies if a TeraBox cookie is valid by making a direct query.
- * Tests multiple random video links (up to 3) to avoid failing if a single link is deleted or flagged.
+ * Strictly verifies if a TeraBox cookie is valid by checking the user profile.
+ * This directly validates the ndus cookie without relying on file shares.
  */
 async function verifyTeraBoxCookie(ndus, testUrls = []) {
-  const customProxy = process.env.STREAM_PROXY_URL || '';
-  // Fallback to a few known urls if none provided
-  if (!testUrls || testUrls.length === 0) {
-    testUrls = ["p8_fCfGOC0XVNK75HYroHQ"]; 
-  }
-  
-  let lastError = null;
-
-  for (let i = 0; i < testUrls.length; i++) {
-    const testShortUrl = testUrls[i];
-    try {
-      if (customProxy) {
-        const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${testShortUrl}&ndus=${encodeURIComponent(ndus || '')}`;
-        const proxyResponse = await axios.get(proxyUrl, {
-          timeout: 8000,
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-          }
-        });
-
-        const data = proxyResponse.data;
-        if (data && data.error) {
-          // If the file is deleted (errno 31066) or another non-cookie error, try next video
-          const errNo = data.errno || data.code || -1;
-          const errMsg = data.errmsg || "Unknown proxy error";
-          const error = new Error(`${errMsg} (code ${errNo})`);
-          error.errno = errNo;
-          throw error;
-        }
-        return true; // Success!
-      } else {
-        // If no custom proxy, do a direct local call
-        const listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20`;
-        const listRes = await axios.get(listUrl, {
-          timeout: 8000,
-          headers: { 
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", 
-            "Cookie": `ndus=${ndus}; lang=en;`, 
-            "Accept": "application/json" 
-          }
-        });
-        
-        const errno = listRes.data.errno ?? listRes.data.code ?? -1;
-        if (errno !== 0) {
-          const error = new Error(`${listRes.data.errmsg} (code ${errno})`);
-          error.errno = errno;
-          throw error;
-        }
-        return true; // Success!
+  try {
+    const url = 'https://www.1024tera.com/api/user/getinfo?app_id=250528';
+    const res = await axios.get(url, {
+      timeout: 8000,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Cookie": `ndus=${ndus}; lang=en;`,
+        "Accept": "application/json"
       }
-    } catch (err) {
-      lastError = err;
-      console.warn(`[Verify] Failed for video ${testShortUrl}. Error: ${err.message}`);
-      // Wait 1 second before retrying with next video
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-  }
+    });
 
-  // If ALL videos failed, throw the last error (most likely the cookie is bad)
-  throw lastError;
+    const errno = res.data.errno ?? res.data.code ?? -1;
+    if (errno !== 0) {
+      const error = new Error(`Cookie invalid or expired (code ${errno})`);
+      error.errno = errno;
+      throw error;
+    }
+    
+    // Check if we actually got user info back just to be absolutely sure
+    if (!res.data.avatar_url && !res.data.uk) {
+       const error = new Error(`Cookie invalid or expired (no user data)`);
+       error.errno = -6;
+       throw error;
+    }
+
+    return true; // Success!
+  } catch (err) {
+    if (err.response) {
+      const error = new Error(`HTTP Error ${err.response.status}`);
+      error.errno = err.response.status;
+      throw error;
+    }
+    throw err;
+  }
 }
 
 module.exports = {

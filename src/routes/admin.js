@@ -614,27 +614,11 @@ router.post('/cookies/:id/verify', async (req, res) => {
     const ndus = cookie.value;
     
     // Test the cookie strictly without fallbacks
-    const { verifyTeraBoxCookie, extractShortUrl } = require('../utils/terabox');
-    
-    // Fetch up to 10 videos to use as test subjects to avoid hitting rate limits on a single hardcoded link
-    const videosSnapshot = await db.collection('videos').limit(10).get();
-    let testUrls = [];
-    if (!videosSnapshot.empty) {
-      videosSnapshot.forEach(vdoc => {
-        const vdata = vdoc.data();
-        if (vdata.teraboxLink) {
-          const s = extractShortUrl(vdata.teraboxLink);
-          if (s && !s.includes('undefined')) testUrls.push(s);
-        }
-      });
-    }
-    
-    // Shuffle and pick up to 3 random videos
-    testUrls = testUrls.sort(() => 0.5 - Math.random()).slice(0, 3);
+    const { verifyTeraBoxCookie } = require('../utils/terabox');
     
     try {
       // If this throws, the cookie is invalid or blocked
-      await verifyTeraBoxCookie(ndus, testUrls);
+      await verifyTeraBoxCookie(ndus);
     } catch (verifyError) {
       return res.status(400).json({ 
         status: 'error', 
