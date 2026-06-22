@@ -74,7 +74,7 @@ setInterval(() => {
  * Resolves a TeraBox link using a rotation pool of active cookies.
  * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
  */
-async function parseWithCookieRotation(url, reqCookie = null) {
+async function parseWithCookieRotation(url, reqCookie = null, user = null) {
   const cacheKey = `${url}_${reqCookie || ''}`;
   const cached = parseCache.get(cacheKey);
   if (cached && Date.now() < cached.expiry) {
@@ -109,53 +109,94 @@ async function parseWithCookieRotation(url, reqCookie = null) {
     return result;
   }
 
-  const promises = activeCookies.map(async (cookieObj) => {
-    try {
-      console.log(`[Cookies] Attempting with cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
-      const parsedData = await parseTeraBoxLink(url, cookieObj.value);
+  const isPremium = user && (
+    user.role === 'premium' || 
+    user.role === 'admin' || 
+    (user.premiumPlan && user.premiumPlan.status === 'active')
+  );
 
-      // Increment requestCount and successCount, reset failCount (run asynchronously)
-      const updates = {
-        requestCount: (cookieObj.requestCount || 0) + 1,
-        successCount: (cookieObj.successCount || 0) + 1,
-        failCount: 0,
-        updatedAt: new Date()
-      };
-      db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
-        console.error(`[Cookies] Failed to update success stats for ${cookieObj.name}:`, e.message);
-      });
+  let primaryPool = [];
+  let secondaryPool = [];
 
-      return { parsedData, activeCookie: cookieObj.value };
-    } catch (err) {
-      console.error(`[Cookies] Cookie "${cookieObj.name}" failed: ${err.message}`);
-      
-      // Increment failCount in Firestore (run asynchronously)
-      const newFailCount = (cookieObj.failCount || 0) + 1;
-      const updates = {
-        requestCount: (cookieObj.requestCount || 0) + 1,
-        unsuccessCount: (cookieObj.unsuccessCount || 0) + 1,
-        failCount: newFailCount,
-        updatedAt: new Date()
-      };
-      if (newFailCount >= 10) {
-        updates.status = 'expired';
-        console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 failures. Moving to expired.`);
-      }
-      db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
-        console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
-      });
-
-      throw err; // Must throw to let Promise.any know this attempt failed
+  if (isPremium) {
+    primaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+    secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
+    if (primaryPool.length === 0) {
+      primaryPool = secondaryPool;
+      secondaryPool = [];
     }
-  });
+  } else {
+    primaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
+    secondaryPool = activeCookies.filter(c => c.cookieType === 'premium');
+    if (primaryPool.length === 0) {
+      primaryPool = secondaryPool;
+      secondaryPool = [];
+    }
+  }
+
+  const executePool = async (pool, poolName) => {
+    if (pool.length === 0) throw new Error(`Empty ${poolName} pool`);
+    const promises = pool.map(async (cookieObj) => {
+      try {
+        console.log(`[Cookies] Attempting with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
+        const parsedData = await parseTeraBoxLink(url, cookieObj.value);
+
+        // Increment requestCount and successCount, reset failCount (run asynchronously)
+        const updates = {
+          requestCount: (cookieObj.requestCount || 0) + 1,
+          successCount: (cookieObj.successCount || 0) + 1,
+          failCount: 0,
+          updatedAt: new Date()
+        };
+        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
+          console.error(`[Cookies] Failed to update success stats for ${cookieObj.name}:`, e.message);
+        });
+
+        return { parsedData, activeCookie: cookieObj.value };
+      } catch (err) {
+        console.error(`[Cookies] ${poolName} cookie "${cookieObj.name}" failed: ${err.message}`);
+        
+        // Increment failCount in Firestore (run asynchronously)
+        const newFailCount = (cookieObj.failCount || 0) + 1;
+        const updates = {
+          requestCount: (cookieObj.requestCount || 0) + 1,
+          unsuccessCount: (cookieObj.unsuccessCount || 0) + 1,
+          failCount: newFailCount,
+          updatedAt: new Date()
+        };
+        if (newFailCount >= 10) {
+          updates.status = 'expired';
+          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 failures. Moving to expired.`);
+        }
+        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
+          console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
+        });
+
+        throw err; // Must throw to let Promise.any know this attempt failed
+      }
+    });
+
+    return await Promise.any(promises);
+  };
 
   try {
-    // Run all cookies in PARALLEL. The fastest valid cookie will win and return immediately (Turbo Speed)
-    const result = await Promise.any(promises);
+    // Run the primary pool
+    const result = await executePool(primaryPool, isPremium ? 'Premium' : 'Normal');
     parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
     return result;
-  } catch (aggregateError) {
-    throw new Error("All active cookies failed to resolve the TeraBox link.");
+  } catch (primaryError) {
+    console.warn(`[Cookies] Primary pool (${isPremium ? 'Premium' : 'Normal'}) failed. Attempting secondary pool fallback...`);
+    if (secondaryPool.length > 0) {
+      try {
+        const result = await executePool(secondaryPool, isPremium ? 'Normal' : 'Premium');
+        parseCache.set(cacheKey, { data: result, expiry: Date.now() + 2 * 60 * 60 * 1000 });
+        return result;
+      } catch (secondaryError) {
+        throw new Error("All active cookies (Primary and Secondary pools) failed to resolve the TeraBox link.");
+      }
+    } else {
+      throw new Error("All active cookies failed to resolve the TeraBox link and no secondary pool available.");
+    }
   }
 }
 
@@ -171,7 +212,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
 
   try {
-    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie);
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user);
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
@@ -312,7 +353,7 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
       console.log(`[Thumbnail API] Video ${id} not found in R2. Resolving from TeraBox on-the-fly...`);
       try {
         const customCookie = req.headers['x-terabox-cookie'] || null;
-        const { parsedData: freshParsed } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+        const { parsedData: freshParsed } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
 
         if (freshParsed && freshParsed.thumbnail) {
           // Upload to R2 (takes ~150-200ms)
@@ -365,7 +406,7 @@ router.get('/stream', async (req, res) => {
       const rawUrl = parsed.rawUrl;
       if (!dlink && rawUrl) {
         console.log(`[Video Proxy] Resolving raw URL on-the-fly: ${rawUrl}`);
-        const resolved = await parseWithCookieRotation(rawUrl, ndus);
+        const resolved = await parseWithCookieRotation(rawUrl, ndus, req.user);
         dlink = resolved.parsedData.dlink;
       }
     } catch (err) {
@@ -709,7 +750,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
     let activeCookie = "";
 
     try {
-      const { parsedData, activeCookie: resolvedCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie);
+      const { parsedData, activeCookie: resolvedCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
       freshDlink = parsedData.dlink;
       activeCookie = resolvedCookie;
     } catch (err) {
