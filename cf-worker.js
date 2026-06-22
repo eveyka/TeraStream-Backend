@@ -258,8 +258,8 @@ async function resolveShareLink(shorturl, ndus) {
   const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
-  // Step 1: Fetch the share page HTML from 1024tera.com (works from CF edge)
-  const sharePage = `https://www.1024tera.com/sharing/link?surl=${shorturl}`;
+  // Step 1: Fetch the share page HTML from teraboxapp.com (works from CF edge)
+  const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${shorturl}`;
   const htmlRes = await fetch(sharePage, {
     headers: {
       "User-Agent": UA,
@@ -292,7 +292,7 @@ async function resolveShareLink(shorturl, ndus) {
   }
 
   // Step 2: Get share list — works on CF edge (errno: 0), no jsToken needed for basic data
-  let listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  let listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
   if (jsToken) listUrl += `&web=1&channel=0&jsToken=${encodeURIComponent(jsToken)}`;
 
   const listRes = await fetch(listUrl, {
@@ -341,7 +341,7 @@ async function resolveShareLink(shorturl, ndus) {
 
   // Step 3: Get dlink via /share/download (works from CF edge with valid sign)
   if (sign && shareid && ukVal && fid) {
-    const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+    const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
 
     const dlRes = await fetch(dlUrl, {
       headers: {
@@ -421,7 +421,7 @@ export default {
       if (!surl) return new Response("Missing surl", { status: 400 });
       const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
       const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-      const sharePage = `https://www.1024tera.com/sharing/link?surl=${surl}`;
+      const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${surl}`;
       try {
         const htmlRes = await fetch(sharePage, {
           headers: {
@@ -459,14 +459,14 @@ export default {
 
       const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
       const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-      const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${uk}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${timestamp}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+      const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${uk}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${timestamp}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
 
       try {
         const dlRes = await fetch(dlUrl, {
           headers: {
             "User-Agent": UA,
             "Cookie": cookieStr,
-            "Referer": "https://www.1024tera.com/",
+            "Referer": "https://www.teraboxapp.com/",
             "Accept": "application/json"
           },
           redirect: "manual"

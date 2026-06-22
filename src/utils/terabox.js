@@ -152,7 +152,7 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
 
   try {
     const htmlRes = await axios.get(sharePage, {
-      timeout: 3000,
+      timeout: 8000,
       maxRedirects: 5,
       responseType: 'text',
       headers: { 
@@ -190,11 +190,11 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
   }
 
   // Fetch share list
-  let listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  let listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
   if (logid) listUrl += `&dp-logid=${encodeURIComponent(logid)}`;
 
   const listRes = await axios.get(listUrl, {
-    timeout: 3000,
+    timeout: 8000,
     headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
   });
 
@@ -258,7 +258,7 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
     try {
       const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve_download&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid=${fid}&ndus=${encodeURIComponent(ndus || '')}`;
       const resolverResponse = await axios.get(resolverUrl, {
-        timeout: 3000,
+        timeout: 8000,
         headers: { "User-Agent": UA }
       });
 
@@ -281,9 +281,9 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
   if (sign && shareid && ukVal && fid) {
     console.log(`[Parser] Trying direct /share/download...`);
     try {
-      const dlUrl = `https://www.1024tera.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+      const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
       const dlRes = await axios.get(dlUrl, {
-        timeout: 3000,
+        timeout: 8000,
         maxRedirects: 0,
         validateStatus: (s) => true,
         headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
@@ -322,7 +322,7 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
 async function resolveWithLegacyProxy(shorturl, ndus) {
   const proxyUrl = `https://tbx-proxy.shakir-ansarii075.workers.dev/?mode=resolve&surl=${shorturl}&raw=1`;
   const proxyResponse = await axios.get(proxyUrl, {
-    timeout: 4000,
+    timeout: 8000,
     headers: {
       "Cookie": `ndus=${ndus};`,
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -381,7 +381,7 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
 async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
   const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
   const proxyResponse = await axios.get(proxyUrl, {
-    timeout: 5000,
+    timeout: 8000,
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
@@ -431,7 +431,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
   const customProxy = process.env.STREAM_PROXY_URL || '';
   const cookieStr = `ndus=${ndus || ''}; lang=en;`;
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-  const sharePage = `https://www.1024tera.com/sharing/link?surl=${shorturl}`;
+  const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${shorturl}`;
 
   console.log(`[Parser] Resolving shorturl: ${shorturl}`);
 
@@ -639,38 +639,72 @@ function buildThumbnailUrl(protocol, host, videoId) {
  */
 async function verifyTeraBoxCookie(ndus, testUrls = []) {
   try {
-    const url = 'https://www.1024tera.com/api/user/getinfo?app_id=250528';
-    const res = await axios.get(url, {
-      timeout: 8000,
+    const testShortUrl = "9qoxWdM4yNhAt8qdVMdSVA";
+    const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${testShortUrl}`;
+    const cookieStr = `ndus=${ndus}; lang=en;`;
+    const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+    // 1. Fetch share HTML
+    const htmlRes = await axios.get(sharePage, {
+      timeout: 15000,
       headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Cookie": `ndus=${ndus}; lang=en;`,
-        "Accept": "application/json"
+        "User-Agent": UA,
+        "Cookie": cookieStr,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
       }
     });
 
-    const errno = res.data.errno ?? res.data.code ?? -1;
-    if (errno !== 0) {
-      const error = new Error(`Cookie invalid or expired (code ${errno})`);
-      error.errno = errno;
-      throw error;
-    }
-    
-    // Check if we actually got user info back just to be absolutely sure
-    if (!res.data.avatar_url && !res.data.uk) {
-       const error = new Error(`Cookie invalid or expired (no user data)`);
-       error.errno = -6;
-       throw error;
+    const html = htmlRes.data;
+    let sign = "", timestamp = "", uk = "";
+    const ogMatch = html.match(/property="og:image" content="([^"]+)"/) || html.match(/content="([^"]+)" property="og:image"/);
+    if (ogMatch) {
+      const u = new URL(ogMatch[1].replace(/&amp;/g, "&"));
+      sign = u.searchParams.get("sign") || "";
+      timestamp = u.searchParams.get("time") || "";
+      uk = u.searchParams.get("vuk") || "";
     }
 
-    return true; // Success!
-  } catch (err) {
-    if (err.response) {
-      const error = new Error(`HTTP Error ${err.response.status}`);
-      error.errno = err.response.status;
-      throw error;
+    // 2. Fetch list
+    const listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20&by=name&order=asc`;
+    const listRes = await axios.get(listUrl, {
+      timeout: 15000,
+      headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+    });
+    
+    const listData = listRes.data;
+    if (listData.errno !== 0) {
+      throw new Error(`Share list fetch failed (code ${listData.errno})`);
     }
-    throw err;
+
+    const file = listData.list && listData.list[0];
+    if (!file) throw new Error("No files in test share link");
+    const fid = file.fs_id || file.fid;
+    const shareid = listData.shareid || listData.share_id;
+
+    // 3. Request download link
+    const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${uk}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${timestamp}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+    const dlRes = await axios.get(dlUrl, {
+      timeout: 15000,
+      maxRedirects: 0,
+      validateStatus: () => true,
+      headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+    });
+
+    if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
+      return true; // Success!
+    }
+
+    const dlData = dlRes.data || {};
+    if (dlData.errno === 0 && dlData.dlink) {
+      return true; // Success!
+    }
+
+    const errNo = dlData.errno ?? dlRes.status;
+    const errMsg = dlData.errmsg || "failed to obtain dlink";
+    throw new Error(`Verification failed on download step (code ${errNo}: ${errMsg})`);
+
+  } catch (err) {
+    throw new Error(`Cookie verification failed: ${err.message}`);
   }
 }
 
