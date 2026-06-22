@@ -602,6 +602,20 @@ router.post('/play', checkAuth(false), async (req, res) => {
         updates.thumbnail = thumbnail;
       }
 
+      // Auto-heal missing metadata for older cached videos on-the-fly
+      if (height && !videoData.height) {
+        updates.height = parseInt(height);
+      }
+      if (width && !videoData.width) {
+        updates.width = parseInt(width);
+      }
+      if (duration && !videoData.duration) {
+        updates.duration = parseInt(duration);
+      }
+      if (subtitles && (!videoData.subtitles || videoData.subtitles.length === 0)) {
+        updates.subtitles = subtitles;
+      }
+
       // Check if it's eligible for a coin reward
       if (videoData.isNew === true) {
         updates.isNew = false; // Reset the flag so coins aren't earned again
@@ -1325,7 +1339,8 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       };
     } else {
       console.log(`[HLS Playlist] Cache miss or custom cookie. Resolving fresh link...`);
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+      const customCookie = req.headers['x-terabox-cookie'] || null;
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
       freshParsed = resolved.parsedData;
       activeCookie = resolved.activeCookie;
 
@@ -1357,8 +1372,18 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     res.send(rewrittenPlaylist);
   } catch (error) {
     console.error(`[HLS Playlist] Error fetching quality ${quality}:`, error.message);
-    // If signature has expired or fetching failed, redirect the player to the progressive fallback stream
-    console.warn(`[HLS Playlist] Redirecting to progressive fallback for video ${id}`);
+
+    // If requested quality is not 360p, redirect to 360p as the primary HLS fallback
+    if (quality !== 'M3U8_AUTO_360') {
+      const host = req.get('host');
+      const protocol = getProtocol(req);
+      const redirectUrl = `${protocol}://${host}/api/video/hls/playlist?id=${id}&quality=M3U8_AUTO_360`;
+      console.warn(`[HLS Playlist] Quality ${quality} failed for video ${id}. Redirecting to 360p HLS fallback playlist: ${redirectUrl}`);
+      return res.redirect(302, redirectUrl);
+    }
+
+    // If 360p itself fails, redirect the player to the progressive fallback stream
+    console.warn(`[HLS Playlist] 360p sub-playlist failed. Redirecting to progressive fallback for video ${id}`);
     
     try {
       const docRef = db.collection('videos').doc(id);
@@ -1366,11 +1391,10 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       if (videoDoc.exists) {
         const videoData = videoDoc.data();
         
-        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
+        const customCookie = req.headers['x-terabox-cookie'] || null;
         
         // Dynamically resolve fallback stream URL on-the-fly
-        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
 
         const host = req.get('host');
         const protocol = getProtocol(req);
