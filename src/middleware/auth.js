@@ -1,6 +1,22 @@
 const { auth, db } = require('../config/firebase');
 
 /**
+ * Robustly parse any Firestore Timestamp / serialised Timestamp / JS Date / ISO string into a JS Date.
+ * Returns null if the value cannot be parsed or is clearly invalid.
+ */
+const parseExpiryDate = (exp) => {
+  if (!exp) return null;
+  // Firestore Timestamp object with toDate() method
+  if (typeof exp.toDate === 'function') return exp.toDate();
+  // Serialised Firestore Timestamp { seconds, nanoseconds } or { _seconds, _nanoseconds }
+  if (typeof exp.seconds === 'number') return new Date(exp.seconds * 1000);
+  if (typeof exp._seconds === 'number') return new Date(exp._seconds * 1000);
+  // ISO string or numeric timestamp
+  const d = new Date(exp);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+/**
  * Middleware to verify Firebase ID tokens.
  * Supports public/optional auth (bypasses for guest users instead of throwing 401).
  * @param {boolean} required - If true, throws 401 if token is missing.
@@ -55,23 +71,31 @@ function checkAuth(required = true) {
       }
 
       // Automatically check and handle premium plan expiration
-      if (userProfile.role === 'premium' && userProfile.premiumPlan && userProfile.premiumPlan.expiresAt) {
-        const exp = userProfile.premiumPlan.expiresAt;
-        const expiresAt = typeof exp.toDate === 'function' 
-          ? exp.toDate() 
-          : (exp.seconds ? new Date(exp.seconds * 1000) : (exp._seconds ? new Date(exp._seconds * 1000) : new Date(exp)));
-        
-        if (!isNaN(expiresAt.getTime()) && expiresAt < new Date()) {
-          userProfile.role = 'user';
-          userProfile.premiumPlan.status = 'expired';
-          if (userDoc.exists) {
-            await db.collection('users').doc(uid).update({
-              role: 'user',
-              'premiumPlan.status': 'expired'
-            });
-            console.log(`[Auth Middleware] Premium expired for user ${uid}. Downgraded to user role.`);
+      if (userProfile.role === 'premium' && userProfile.premiumPlan) {
+        const { expiresAt: rawExpiry } = userProfile.premiumPlan;
+
+        if (rawExpiry) {
+          // Parse the expiry using the robust helper
+          const expiresAt = parseExpiryDate(rawExpiry);
+
+          if (expiresAt === null) {
+            // Could not parse — treat as LIFETIME (do not expire)
+            console.warn(`[Auth Middleware] Could not parse premiumPlan.expiresAt for user ${uid}. Treating as active.`);
+          } else if (expiresAt < new Date()) {
+            // Expiry date is valid and is in the past — downgrade
+            userProfile.role = 'user';
+            userProfile.premiumPlan.status = 'expired';
+            if (userDoc.exists) {
+              await db.collection('users').doc(uid).update({
+                role: 'user',
+                'premiumPlan.status': 'expired'
+              });
+              console.log(`[Auth Middleware] Premium expired for user ${uid}. Downgraded to user role.`);
+            }
           }
+          // else: expiry is in the future — keep as premium (no action)
         }
+        // else: no expiresAt means LIFETIME premium — keep as premium
       }
 
       if (!userDoc.exists) {
