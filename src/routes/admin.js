@@ -601,6 +601,45 @@ router.delete('/cookies/:id', async (req, res) => {
   }
 });
 
+// 12.0 POST /api/admin/cookies/reset-stats
+// Reset stats (requests, success, failed counts) for all cookies to 0
+router.post('/cookies/reset-stats', async (req, res) => {
+  try {
+    const snapshot = await db.collection('cookies').get();
+    
+    // In mock DB or without batch support, update individually or using a batch if available
+    const batch = typeof db.batch === 'function' ? db.batch() : null;
+    const promises = [];
+
+    snapshot.forEach(doc => {
+      const docRef = db.collection('cookies').doc(doc.id);
+      const updatePayload = {
+        requestCount: 0,
+        successCount: 0,
+        unsuccessCount: 0,
+        failCount: 0,
+        updatedAt: new Date()
+      };
+      if (batch) {
+        batch.update(docRef, updatePayload);
+      } else {
+        promises.push(docRef.update(updatePayload));
+      }
+    });
+
+    if (batch) {
+      await batch.commit();
+    } else {
+      await Promise.all(promises);
+    }
+
+    res.json({ status: 'success', message: 'All cookie request statistics have been reset to 0.' });
+  } catch (error) {
+    console.error('[Admin API] Reset stats error:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 12.1 POST /api/admin/cookies/:id/verify
 // Verify if a cookie is working or expired/defective
 router.post('/cookies/:id/verify', async (req, res) => {
