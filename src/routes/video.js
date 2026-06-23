@@ -224,7 +224,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: finalThumbnailUrl,
-        streamUrl: parsedData.dlink || proxyStreamUrl,
+        streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
         activeCookie: activeCookie
@@ -1071,7 +1071,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-      streamUrl: freshDlink || proxyStreamUrl,
+      streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink, // return resolved direct link for downloader or native players
       activeCookie: resolvedCookie,
