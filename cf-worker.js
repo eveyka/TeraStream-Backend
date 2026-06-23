@@ -627,7 +627,7 @@ export default {
     try {
       // 1. Decrypt token and handle direct dlink or on-the-fly raw URL resolution
       const decrypted = await decryptToken(token, secretKey);
-      let dlink = decrypted.dlink;
+      let dlink = decrypted.dlink ? decrypted.dlink.trim().replace(/^http:\/\//i, 'https://') : decrypted.dlink;
       let ndus = decrypted.ndus;
       const rawUrl = decrypted.rawUrl;
       const videoId = decrypted.videoId;
@@ -646,7 +646,8 @@ export default {
         const resolveRes = await fetch(resolveApiUrl);
         const resolveData = await resolveRes.json();
         if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
-          return { dlink: resolveData.dlink, ndus: resolveData.activeCookie || ndus };
+          const cleanDlink = resolveData.dlink.trim().replace(/^http:\/\//i, 'https://');
+          return { dlink: cleanDlink, ndus: resolveData.activeCookie || ndus };
         } else {
           throw new Error(resolveData.message || "Failed to force resolve raw URL via backend");
         }
@@ -664,7 +665,7 @@ export default {
             console.log("[Worker] Attempting direct CF edge resolution (bypass IP block)...");
             const edgeResult = await resolveShareLink(shorturl, ndus);
             if (!edgeResult.error && edgeResult.dlink) {
-              dlink = edgeResult.dlink;
+              dlink = edgeResult.dlink.trim().replace(/^http:\/\//i, 'https://');
               edgeResolved = true;
               console.log("[Worker] CF edge resolution SUCCESS. dlink obtained without Vercel.");
             } else {
@@ -698,7 +699,7 @@ export default {
             }
 
             if (resolveOk && resolveData && resolveData.status === 'success' && resolveData.dlink) {
-              dlink = resolveData.dlink;
+              dlink = resolveData.dlink.trim().replace(/^http:\/\//i, 'https://');
               const resolvedCookie = resolveData.activeCookie;
               if (resolvedCookie) {
                 ndus = resolvedCookie;

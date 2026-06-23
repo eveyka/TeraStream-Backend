@@ -757,7 +757,13 @@ async function verifyTeraBoxCookie(ndus, testUrls = []) {
 module.exports = {
   extractShortUrl,
   extractFullToken,
-  parseTeraBoxLink,
+  parseTeraBoxLink: async (shareUrl, ndus, options = {}) => {
+    const result = await parseTeraBoxLink(shareUrl, ndus, options);
+    if (result && result.dlink) {
+      result.dlink = result.dlink.trim().replace(/^http:\/\//i, 'https://');
+    }
+    return result;
+  },
   encryptStreamToken,
   decryptStreamToken,
   buildProxyStreamUrl,
