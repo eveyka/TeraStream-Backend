@@ -307,7 +307,8 @@ async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initi
  */
 async function resolveShareLink(shorturl, ndus) {
   const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
-  const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  // Mobile app User-Agent and package headers to bypass bot blocks
+  const UA = "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36";
   const videoExts = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
 
   const tryLegacyProxy = async () => {
@@ -317,7 +318,7 @@ async function resolveShareLink(shorturl, ndus) {
       const legacyRes = await fetch(legacyUrl, {
         headers: {
           "Cookie": `ndus=${ndus || ''};`,
-          "User-Agent": UA
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         }
       });
       const legacyData = await legacyRes.json();
@@ -346,99 +347,53 @@ async function resolveShareLink(shorturl, ndus) {
     return null;
   };
 
-  // Step 1: Fetch the share page HTML from rotated domains to bypass IP blocks & bot checks
   const domains = [
-    "www.teraboxapp.com",
     "www.1024tera.com",
+    "www.teraboxapp.com",
     "www.terabox.com",
     "www.teraboxlink.com",
     "www.momotera.com",
     "www.mihaterabox.com"
   ];
 
-  let html = "";
-  let successDomain = "www.teraboxapp.com";
+  let listData = null;
+  let successDomain = "www.1024tera.com";
 
+  // Step 1: Call share/list using rotated domains with Mobile headers
   for (const domain of domains) {
-    const sharePage = `https://${domain}/sharing/link?surl=${shorturl}`;
+    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
     try {
-      console.log(`[Worker] Attempting HTML fetch from domain: ${domain}`);
-      const htmlRes = await fetch(sharePage, {
+      console.log(`[Worker] Fetching list from: ${domain}`);
+      const listRes = await fetch(listUrl, {
         headers: {
           "User-Agent": UA,
           "Cookie": cookieStr,
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "Accept-Language": "en-US,en;q=0.9",
+          "X-Requested-With": "com.dubox.drive",
+          "Accept": "application/json",
+          "Referer": `https://${domain}/`
         },
-        redirect: "follow",
-        signal: AbortSignal.timeout(2500)
+        signal: AbortSignal.timeout(4000)
       });
-      const tempHtml = await htmlRes.text();
-      if (tempHtml && !tempHtml.includes("need verify") && !tempHtml.includes("errno")) {
-        html = tempHtml;
+      const data = await listRes.json();
+      if (data && (data.errno ?? data.code ?? -1) === 0) {
+        listData = data;
         successDomain = domain;
-        console.log(`[Worker] HTML successfully fetched from domain: ${domain}`);
+        console.log(`[Worker] Successful list fetch from domain: ${domain}`);
         break;
       } else {
-        console.warn(`[Worker] Domain ${domain} returned verification page or error payload.`);
+        console.warn(`[Worker] Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
       }
-    } catch (htmlErr) {
-      console.warn(`[Worker] Failed to fetch HTML from domain ${domain}:`, htmlErr.message);
+    } catch (err) {
+      console.warn(`[Worker] Failed to fetch list from domain ${domain}:`, err.message);
     }
   }
 
-  const sharePage = `https://${successDomain}/sharing/link?surl=${shorturl}`;
-
-  // If HTML is empty or blocked across all domains, try legacy proxy directly
-  if (!html || html.includes("need verify") || html.includes("errno")) {
-    console.warn("[Worker] All domains blocked or require verification. Swapping to legacy proxy...");
+  // Fallback to legacy proxy if list fetch failed on all domains
+  if (!listData) {
+    console.warn("[Worker] All domains failed to fetch list. Trying legacy proxy...");
     const legacyResult = await tryLegacyProxy();
     if (legacyResult) return legacyResult;
-  }
-
-  // Extract jsToken
-  let jsToken = "";
-  const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
-  const fn2 = html.match(/fn\("([^"]+)"\)/);
-  if (fn1) jsToken = fn1[1];
-  else if (fn2) jsToken = fn2[1];
-
-  // Extract sign/timestamp/uk from og:image meta
-  let sign = "", timestamp = "", uk = "";
-  const ogMatch = html.match(/property="og:image" content="([^"]+)"/);
-  if (ogMatch) {
-    try {
-      const u = new URL(ogMatch[1].replace(/&amp;/g, "&"));
-      sign = u.searchParams.get("sign") || "";
-      timestamp = u.searchParams.get("time") || "";
-      uk = u.searchParams.get("vuk") || "";
-    } catch (_) {}
-  }
-
-  // Step 2: Get share list — works on CF edge (errno: 0), no jsToken needed for basic data
-  let listUrl = `https://${successDomain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
-  if (jsToken) listUrl += `&web=1&channel=0&jsToken=${encodeURIComponent(jsToken)}`;
-
-  let listData = null;
-  try {
-    const listRes = await fetch(listUrl, {
-      headers: {
-        "User-Agent": UA,
-        "Cookie": cookieStr,
-        "Referer": sharePage,
-        "Accept": "application/json"
-      }
-    });
-    listData = await listRes.json();
-  } catch (listErr) {
-    console.warn("[Worker] Failed to fetch list data:", listErr.message);
-  }
-
-  if (!listData || (listData.errno ?? listData.code ?? -1) !== 0) {
-    console.warn("[Worker] List fetch failed or errno !== 0. Swapping to legacy proxy...");
-    const legacyResult = await tryLegacyProxy();
-    if (legacyResult) return legacyResult;
-    return { error: true, errno: listData?.errno ?? -1, errmsg: listData?.errmsg || "share list failed" };
+    return { error: true, errno: -1, errmsg: "Failed to fetch share list from all domains" };
   }
 
   const fileList = listData.list || [];
@@ -447,8 +402,7 @@ async function resolveShareLink(shorturl, ndus) {
   }
 
   const shareid = String(listData.shareid || listData.share_id || "");
-  const ukVal   = String(listData.uk || uk || "");
-  const tsVal   = String(listData.server_time || timestamp || "");
+  const ukVal   = String(listData.uk || "");
 
   // Find first video file
   let file = fileList.find(f => videoExts.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
@@ -456,7 +410,7 @@ async function resolveShareLink(shorturl, ndus) {
 
   const fid = String(file.fs_id || file.fid || "");
 
-  // If dlink already present, return it directly (premium accounts may return it)
+  // If dlink is already in the list response (some environments/premium files)
   if (file.dlink) {
     return {
       error: false,
@@ -465,66 +419,79 @@ async function resolveShareLink(shorturl, ndus) {
       thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
       dlink: file.dlink,
       fs_id: fid,
-      shareid, uk: ukVal, sign, timestamp: tsVal
+      shareid, uk: ukVal, sign: "", timestamp: String(listData.server_time || "")
     };
   }
 
-  // Step 3: Get dlink via /share/download (works from CF edge with valid sign)
+  // Extract sign and timestamp from thumbs URL
+  let sign = "";
+  let tsVal = String(listData.server_time || "");
+  const thumbUrlStr = file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "";
+  if (thumbUrlStr) {
+    try {
+      const u = new URL(thumbUrlStr);
+      sign = u.searchParams.get("sign") || "";
+      tsVal = u.searchParams.get("time") || tsVal;
+    } catch (_) {}
+  }
+
+  // Step 2: Get streaming/download link via /share/download (No HTML scraping!)
   if (sign && shareid && ukVal && fid) {
     const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
-
     try {
-      const dlRes = await fetch(dlUrl, {
+      console.log(`[Worker] Fetching download link from: ${successDomain}`);
+      let dlRes = await fetch(dlUrl, {
         headers: {
           "User-Agent": UA,
           "Cookie": cookieStr,
-          "Referer": sharePage,
+          "X-Requested-With": "com.dubox.drive",
+          "Referer": `https://${successDomain}/`,
           "Accept": "application/json"
         },
         redirect: "manual"
       });
 
-      if (dlRes.status >= 300 && dlRes.status < 400) {
-        // Got a redirect — check if it is a real file link or another api redirect
-        const dlink = dlRes.headers.get("location") || "";
-        if (dlink && !dlink.includes("/share/download")) {
-          return {
-            error: false,
-            title: file.server_filename,
-            size: file.size,
-            thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
-            dlink,
-            fs_id: fid,
-            shareid, uk: ukVal, sign, timestamp: tsVal
-          };
-        }
-        console.warn("[Worker] Redirected to another share/download API URL instead of direct link. Trying legacy proxy...");
-      } else {
-        const dlData = await dlRes.json().catch(() => ({}));
-        const dlErrno = dlData.errno ?? dlData.code ?? -1;
-
-        if (dlErrno === 0 && dlData.dlink && !dlData.dlink.includes("/share/download")) {
-          return {
-            error: false,
-            title: file.server_filename,
-            size: file.size,
-            thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
-            dlink: dlData.dlink,
-            fs_id: fid,
-            shareid, uk: ukVal, sign, timestamp: tsVal
-          };
-        }
+      if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.get("location")) {
+        // Follow redirect to the target download server
+        const nextUrl = dlRes.headers.get("location");
+        console.log(`[Worker] Following redirect of /share/download...`);
+        dlRes = await fetch(nextUrl, {
+          headers: {
+            "User-Agent": UA,
+            "Cookie": cookieStr,
+            "X-Requested-With": "com.dubox.drive",
+            "Referer": `https://${successDomain}/`,
+            "Accept": "application/json"
+          },
+          redirect: "manual"
+        });
       }
+
+      const dlData = await dlRes.json().catch(() => ({}));
+      if (dlData.errno === 0 && dlData.dlink) {
+        console.log(`[Worker] /share/download success!`);
+        return {
+          error: false,
+          title: file.server_filename,
+          size: file.size,
+          thumbnail: file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "",
+          dlink: dlData.dlink,
+          fs_id: fid,
+          shareid, uk: ukVal, sign, timestamp: tsVal
+        };
+      }
+      console.warn(`[Worker] /share/download returned error: errno=${dlData.errno}, errmsg=${dlData.errmsg}`);
     } catch (dlErr) {
-      console.warn("[Worker] Direct download resolution error:", dlErr.message);
+      console.warn("[Worker] /share/download resolution error:", dlErr.message);
     }
   }
 
-  // Fallback to legacy proxy if direct resolution fails
+  // Fallback to legacy proxy if mobile emulation failed
+  console.warn("[Worker] Mobile emulation resolution failed. Swapping to legacy proxy...");
   const legacyResult = await tryLegacyProxy();
   if (legacyResult) return legacyResult;
 
-  return { error: true, errno: -2, errmsg: "All resolution methods failed (direct + legacy proxy)" };
+  return { error: true, errno: -2, errmsg: "All resolution methods failed (emulation + legacy proxy)" };
 }
 
 // ─── Main Handler ──────────────────────────────────────────────────────────────

@@ -149,106 +149,76 @@ async function fetchViaProxy(targetUrl, ndus) {
  * This does not resolve the final play/download link.
  */
 async function fetchMetadataLocally(shorturl, cookieStr, UA) {
-  let sign = "", timestamp = "", uk = "", jsToken = "", logid = "";
-  
   const domains = [
-    "www.teraboxapp.com",
     "www.1024tera.com",
+    "www.teraboxapp.com",
     "www.terabox.com",
     "www.teraboxlink.com",
     "www.momotera.com",
     "www.mihaterabox.com"
   ];
   
-  let html = "";
-  let successDomain = "www.teraboxapp.com";
+  let listData = null;
+  let successDomain = "www.1024tera.com";
   
+  // Directly fetch share list using mobile app parameters and headers
   for (const domain of domains) {
-    const sharePage = `https://${domain}/sharing/link?surl=${shorturl}`;
+    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
     try {
-      console.log(`[Parser] Attempting HTML fetch from: ${domain}`);
-      const htmlRes = await axios.get(sharePage, {
-        timeout: 2500,
+      console.log(`[Parser] Attempting list fetch from: ${domain}`);
+      const listRes = await axios.get(listUrl, {
+        timeout: 4000,
         headers: { 
-          "User-Agent": UA, 
+          "User-Agent": "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36", 
           "Cookie": cookieStr, 
-          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" 
+          "X-Requested-With": "com.dubox.drive",
+          "Accept": "application/json",
+          "Referer": `https://${domain}/`
         }
       });
-      const tempHtml = htmlRes.data;
-      if (tempHtml && !tempHtml.includes("need verify") && !tempHtml.includes("errno")) {
-        html = tempHtml;
+      const data = listRes.data;
+      if (data && (data.errno ?? data.code ?? -1) === 0) {
+        listData = data;
         successDomain = domain;
-        console.log(`[Parser] HTML fetch SUCCESS from domain: ${domain}`);
+        console.log(`[Parser] List fetch SUCCESS from domain: ${domain}`);
         break;
       }
-      console.warn(`[Parser] Domain ${domain} returned verification page or empty response`);
+      console.warn(`[Parser] Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
     } catch (htmlErr) {
-      console.warn(`[Parser] Failed to fetch HTML from domain ${domain}: ${htmlErr.message}`);
+      console.warn(`[Parser] Failed to fetch list from domain ${domain}: ${htmlErr.message}`);
     }
   }
 
-  if (!html) {
-    throw new Error("Failed to fetch share page HTML from all domains");
+  if (!listData) {
+    throw new Error("Failed to fetch share list from all domains");
   }
 
-  // Extract jsToken
-  const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
-  const fn2 = html.match(/fn\("([^"]+)"\)/);
-  if (fn1) jsToken = fn1[1];
-  else if (fn2) jsToken = fn2[1];
-
-  logid = findBetween(html, "dp-logid=", "&") || "";
-  if (!logid) { const m = html.match(/dp-logid=([^&"'\s]+)/); if (m) logid = m[1]; }
-
-  // og:image match
-  const ogMatch = html.match(/<meta[^>]*property=['"]og:image['"][^>]*content=['"]([^'"]*)['"]/) ||
-                  html.match(/<meta[^>]*content=['"]([^'"]*)['"][^>]*property=['"]og:image['"]/) ||
-                  html.match(/<meta property="og:image" content="(.*?)"/);
-  if (ogMatch) {
-    try {
-      const u = new URL(ogMatch[1].replace(/&amp;/g, '&'));
-      sign = u.searchParams.get("sign") || "";
-      timestamp = u.searchParams.get("time") || "";
-      uk = u.searchParams.get("vuk") || "";
-    } catch (_) {}
-  }
-  console.log(`[Parser] HTML extracted: jsToken=${jsToken ? 'YES' : 'NO'}, sign=${sign ? 'YES' : 'NO'}, uk=${uk}`);
-
-  // Fetch share list
-  let listUrl = `https://${successDomain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
-  if (logid) listUrl += `&dp-logid=${encodeURIComponent(logid)}`;
-
-  const listRes = await axios.get(listUrl, {
-    timeout: 8000,
-    headers: { 
-      "User-Agent": UA, 
-      "Cookie": cookieStr, 
-      "Referer": `https://${successDomain}/sharing/link?surl=${shorturl}`, 
-      "Accept": "application/json" 
-    }
-  });
-
-  const listErrno = listRes.data.errno ?? listRes.data.code ?? -1;
-  if (listErrno !== 0) {
-    throw new Error(`Share list error: ${listRes.data.errmsg} (${listErrno})`);
-  }
-
-  const fileList = listRes.data.list || [];
+  const fileList = listData.list || [];
   if (fileList.length === 0) throw new Error("No files found in this share link.");
 
   const videoExtensions = [".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".3gp", ".m4v", ".ts", ".wmv"];
   let file = fileList.find(f => videoExtensions.some(e => (f.server_filename || "").toLowerCase().endsWith(e)));
   if (!file) file = fileList[0];
 
-  const shareid = String(listRes.data.shareid || listRes.data.share_id || "");
-  const ukVal = String(listRes.data.uk || uk || "");
-  const tsVal = String(listRes.data.server_time || timestamp || "");
+  const shareid = String(listData.shareid || listData.share_id || "");
+  const ukVal = String(listData.uk || "");
   const fid = String(file.fs_id || file.fid || "");
 
   const sizeInBytes = parseInt(file.size || "0");
   const sizeMb = (sizeInBytes / (1024 * 1024)).toFixed(2);
   const sizeText = parseFloat(sizeMb) > 1024 ? `${(parseFloat(sizeMb) / 1024).toFixed(2)} GB` : `${sizeMb} MB`;
+  
+  // Extract sign and timestamp from thumbs URL
+  let sign = "";
+  let timestamp = String(listData.server_time || "");
+  const thumbUrlStr = file.thumbs?.url3 || file.thumbs?.url2 || file.thumbs?.url1 || "";
+  if (thumbUrlStr) {
+    try {
+      const u = new URL(thumbUrlStr);
+      sign = u.searchParams.get("sign") || "";
+      timestamp = u.searchParams.get("time") || timestamp;
+    } catch (_) {}
+  }
   const thumbnail = file.thumbs ? (file.thumbs.url3 || file.thumbs.url2 || file.thumbs.url1 || "") : "";
 
   return {
@@ -257,12 +227,12 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA) {
     thumbnail,
     shortUrl: shorturl,
     fs_id: fid,
-    jsToken,
-    logid,
+    jsToken: "",
+    logid: "",
     shareid,
     uk: ukVal,
     sign,
-    timestamp: tsVal,
+    timestamp,
     file_dlink: file.dlink || null,
     successDomain
   };
@@ -285,11 +255,11 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
     };
   }
 
-  // Strategy 1: Call Cloudflare Worker (hybrid resolve_download mode)
+  // Strategy 1: Call Cloudflare Worker (using resolve mode)
   if (customProxy) {
     console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
     try {
-      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve_download&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid=${fid}&ndus=${encodeURIComponent(ndus || '')}`;
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
       const resolverResponse = await axios.get(resolverUrl, {
         timeout: 8000,
         headers: { "User-Agent": UA }
@@ -298,15 +268,15 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
       const result = resolverResponse.data;
 
       if (!result.error && result.dlink) {
-        console.log(`[Parser] CF Worker hybrid resolver SUCCESS. dlink obtained.`);
+        console.log(`[Parser] CF Worker resolver SUCCESS. dlink obtained.`);
         return {
           title, size, thumbnail, dlink: result.dlink, shortUrl: shorturl,
           fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
         };
       }
-      console.warn(`[Parser] CF Worker hybrid resolver returned error: ${result.errmsg} (${result.errno}). Trying direct fallback...`);
+      console.warn(`[Parser] CF Worker resolver returned error: ${result.errmsg} (${result.errno}). Trying direct fallback...`);
     } catch (proxyErr) {
-      console.warn(`[Parser] CF Worker hybrid resolver failed: ${proxyErr.message}. Trying direct fallback...`);
+      console.warn(`[Parser] CF Worker resolver failed: ${proxyErr.message}. Trying direct fallback...`);
     }
   }
 
@@ -315,25 +285,34 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
     console.log(`[Parser] Trying direct /share/download via ${targetDomain}...`);
     try {
       const dlUrl = `https://${targetDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
-      const dlRes = await axios.get(dlUrl, {
+      let dlRes = await axios.get(dlUrl, {
         timeout: 8000,
         maxRedirects: 0,
         validateStatus: (s) => true,
         headers: { 
-          "User-Agent": UA, 
+          "User-Agent": "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36", 
           "Cookie": cookieStr, 
-          "Referer": `https://${targetDomain}/sharing/link?surl=${shorturl}`, 
-          "Accept": "application/json" 
+          "X-Requested-With": "com.dubox.drive",
+          "Referer": `https://${targetDomain}/`,
+          "Accept": "application/json"
         }
       });
 
       if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
-        const dlink = dlRes.headers.location;
-        console.log(`[Parser] Direct /share/download redirect gave dlink!`);
-        return {
-          title, size, thumbnail, dlink, shortUrl: shorturl,
-          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
-        };
+        // Follow redirect to the target download server
+        console.log(`[Parser] Following redirect of /share/download to: ${dlRes.headers.location.substring(0, 80)}...`);
+        dlRes = await axios.get(dlRes.headers.location, {
+          timeout: 8000,
+          maxRedirects: 0,
+          validateStatus: (s) => true,
+          headers: { 
+            "User-Agent": "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36", 
+            "Cookie": cookieStr, 
+            "X-Requested-With": "com.dubox.drive",
+            "Referer": `https://${targetDomain}/`,
+            "Accept": "application/json"
+          }
+        });
       }
 
       const dlData = dlRes.data;
@@ -341,7 +320,7 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
         console.log(`[Parser] Direct /share/download returned dlink in JSON!`);
         return {
           title, size, thumbnail, dlink: dlData.dlink, shortUrl: shorturl,
-          fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
+          fs_id: fid, jsToken: "", logid: "", shareid, uk: ukVal, sign, timestamp: tsVal
         };
       }
       throw new Error(`Direct /share/download failed: errno=${dlData?.errno}, errmsg=${dlData?.errmsg}`);
@@ -690,35 +669,21 @@ function buildThumbnailUrl(protocol, host, videoId) {
 async function verifyTeraBoxCookie(ndus, testUrls = []) {
   try {
     const testShortUrl = "9qoxWdM4yNhAt8qdVMdSVA";
-    const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${testShortUrl}`;
     const cookieStr = `ndus=${ndus}; lang=en;`;
-    const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    const UA = "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36";
+    const headers = {
+      "User-Agent": UA,
+      "Cookie": cookieStr,
+      "X-Requested-With": "com.dubox.drive",
+      "Accept": "application/json",
+      "Referer": "https://www.1024tera.com/"
+    };
 
-    // 1. Fetch share HTML
-    const htmlRes = await axios.get(sharePage, {
-      timeout: 15000,
-      headers: {
-        "User-Agent": UA,
-        "Cookie": cookieStr,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-      }
-    });
-
-    const html = htmlRes.data;
-    let sign = "", timestamp = "", uk = "";
-    const ogMatch = html.match(/property="og:image" content="([^"]+)"/) || html.match(/content="([^"]+)" property="og:image"/);
-    if (ogMatch) {
-      const u = new URL(ogMatch[1].replace(/&amp;/g, "&"));
-      sign = u.searchParams.get("sign") || "";
-      timestamp = u.searchParams.get("time") || "";
-      uk = u.searchParams.get("vuk") || "";
-    }
-
-    // 2. Fetch list
-    const listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20&by=name&order=asc`;
+    // 1. Fetch list directly
+    const listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20`;
     const listRes = await axios.get(listUrl, {
-      timeout: 15000,
-      headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+      timeout: 10000,
+      headers
     });
     
     const listData = listRes.data;
@@ -730,14 +695,19 @@ async function verifyTeraBoxCookie(ndus, testUrls = []) {
     if (!file) throw new Error("No files in test share link");
     const fid = file.fs_id || file.fid;
     const shareid = listData.shareid || listData.share_id;
+    const uk = listData.uk;
 
-    // 3. Request download link
-    const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${uk}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${timestamp}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+    // 2. Request streaming link via /play/stream
+    const dlUrl = `https://www.1024tera.com/play/stream?app_id=250528&uk=${uk}&shareid=${shareid}&fid=${fid}`;
     const dlRes = await axios.get(dlUrl, {
-      timeout: 15000,
+      timeout: 10000,
       maxRedirects: 0,
       validateStatus: () => true,
-      headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+      headers: {
+        ...headers,
+        "Accept-Encoding": "identity",
+        "Accept": "*/*"
+      }
     });
 
     if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
@@ -750,7 +720,7 @@ async function verifyTeraBoxCookie(ndus, testUrls = []) {
     }
 
     const errNo = dlData.errno ?? dlRes.status;
-    const errMsg = dlData.errmsg || "failed to obtain dlink";
+    const errMsg = dlData.errmsg || "failed to obtain dlink via play/stream";
     throw new Error(`Verification failed on download step (code ${errNo}: ${errMsg})`);
 
   } catch (err) {
