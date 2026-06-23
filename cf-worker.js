@@ -652,24 +652,6 @@ export default {
         }
       };
 
-      // ── rawUrl → dlink Cache Lookup (fast path for seeks & refreshes) ────────
-      // If token has rawUrl but no pre-baked dlink, check 30-min edge cache first.
-      // This avoids a full CF-edge resolution on every Range request (seeking).
-      if (!dlink && rawUrl) {
-        try {
-          const dlinkCacheKey = new Request(`https://dlink-cache.local/${encodeURIComponent(rawUrl)}`);
-          const dlinkCached = await caches.default.match(dlinkCacheKey);
-          if (dlinkCached) {
-            const cachedData = await dlinkCached.json();
-            if (cachedData && cachedData.dlink) {
-              console.log("[Worker] rawUrl→dlink cache HIT — using cached dlink.");
-              dlink = cachedData.dlink;
-              if (cachedData.ndus && !ndus) ndus = cachedData.ndus;
-            }
-          }
-        } catch (_) {}
-      }
-
       if (!dlink && rawUrl) {
         const shorturl = extractShortUrl(rawUrl);
         if (shorturl) {
@@ -685,15 +667,6 @@ export default {
               dlink = edgeResult.dlink;
               edgeResolved = true;
               console.log("[Worker] CF edge resolution SUCCESS. dlink obtained without Vercel.");
-              // Cache rawUrl→dlink for 30 min so seeks hit cache instantly
-              ctx.waitUntil(
-                caches.default.put(
-                  new Request(`https://dlink-cache.local/${encodeURIComponent(rawUrl)}`),
-                  new Response(JSON.stringify({ dlink, ndus: ndus || '' }), {
-                    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=1800' }
-                  })
-                ).catch(() => {})
-              );
             } else {
               console.warn("[Worker] CF edge resolution failed:", edgeResult.errmsg, "— falling back to Vercel cookie pool...");
             }
@@ -730,15 +703,6 @@ export default {
               if (resolvedCookie) {
                 ndus = resolvedCookie;
               }
-              // Cache rawUrl→dlink for 30 min
-              ctx.waitUntil(
-                caches.default.put(
-                  new Request(`https://dlink-cache.local/${encodeURIComponent(rawUrl)}`),
-                  new Response(JSON.stringify({ dlink, ndus: ndus || '' }), {
-                    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=1800' }
-                  })
-                ).catch(() => {})
-              );
             } else {
               // Both CF-edge and Vercel failed — all options exhausted
               const errMsg = resolveData?.message || resolveData?.errmsg || "All resolution strategies failed for this video link";
