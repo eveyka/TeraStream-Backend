@@ -724,6 +724,33 @@ export default {
 
       if (!dlink) return new Response("Missing dlink in token", { status: 400, headers: corsHeaders() });
 
+      // ─── HLS Segment / Playlist Fast-Path ──────────────────────────────────
+      const fileName = reqUrl.searchParams.get("file_name") || "";
+      const isHls = fileName === "segment.ts" || fileName === "playlist.m3u8";
+      if (isHls) {
+        console.log(`[Worker] HLS Fast-path requested: ${fileName}`);
+        const hlsHeaders = new Headers();
+        hlsHeaders.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        hlsHeaders.set("Referer", getRefererForUrl(dlink));
+        if (ndus) hlsHeaders.set("Cookie", `ndus=${ndus}; lang=en;`);
+        const clientRange = request.headers.get("Range");
+        if (clientRange) hlsHeaders.set("Range", clientRange);
+
+        const response = await fetch(dlink, {
+          headers: hlsHeaders,
+          redirect: "follow"
+        });
+
+        const rh = new Headers(response.headers);
+        Object.entries(corsHeaders()).forEach(([k, v]) => rh.set(k, v));
+        if (fileName === "segment.ts") {
+          rh.set("content-type", "video/mp2t");
+        } else {
+          rh.set("content-type", "application/x-mpegURL");
+        }
+        return new Response(response.body, { status: response.status, headers: rh });
+      }
+
       // 2. Build TeraBox headers (Simulate Chrome browser)
       const teraH = new Headers();
       teraH.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
