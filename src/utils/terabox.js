@@ -475,6 +475,22 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     try {
       console.log(`[Parser] Strategy 1: Using Custom Edge Proxy for SUPERFAST resolution...`);
       const result = await resolveWithCustomProxy(shorturl, ndus, customProxy);
+      
+      // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
+      if (!result.sign) {
+        try {
+          if (!metadata) {
+            metadata = await fetchMetadataLocally(shorturl, cookieStr, UA);
+          }
+          if (metadata && metadata.sign) {
+            result.sign = metadata.sign;
+            result.timestamp = metadata.timestamp || result.timestamp;
+          }
+        } catch (_) {}
+      } else if (metadata) {
+        if (metadata.timestamp) result.timestamp = metadata.timestamp;
+      }
+      
       // Cache for future requests (do NOT cache the dynamic dlink)
       const cacheData = { ...result };
       delete cacheData.dlink;
@@ -515,6 +531,12 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   console.log(`[Parser] Trying legacy proxy fallback...`);
   try {
     const result = await resolveWithLegacyProxy(shorturl, ndus);
+    
+    // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
+    if (metadata) {
+      if (!result.sign && metadata.sign) result.sign = metadata.sign;
+      if (metadata.timestamp) result.timestamp = metadata.timestamp;
+    }
     
     // Extract metadata from the proxy response to populate cache for future requests
     const legacyMetadata = {
