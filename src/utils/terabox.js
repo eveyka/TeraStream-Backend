@@ -168,7 +168,7 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA) {
     try {
       console.log(`[Parser] Attempting HTML fetch from: ${domain}`);
       const htmlRes = await axios.get(sharePage, {
-        timeout: 6000,
+        timeout: 2500,
         headers: { 
           "User-Agent": UA, 
           "Cookie": cookieStr, 

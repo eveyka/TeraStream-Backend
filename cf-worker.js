@@ -333,7 +333,7 @@ async function resolveShareLink(shorturl, ndus) {
           "Accept-Language": "en-US,en;q=0.9",
         },
         redirect: "follow",
-        signal: AbortSignal.timeout(6000)
+        signal: AbortSignal.timeout(2500)
       });
       const tempHtml = await htmlRes.text();
       if (tempHtml && !tempHtml.includes("need verify") && !tempHtml.includes("errno")) {
