@@ -144,58 +144,88 @@ async function fetchViaProxy(targetUrl, ndus) {
 }
 
 /**
- * Fetches public share metadata locally from 1024tera.com.
+ * Fetches public share metadata locally with domain rotation to bypass blocks.
  * This does not resolve the final play/download link.
  */
-async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
+async function fetchMetadataLocally(shorturl, cookieStr, UA) {
   let sign = "", timestamp = "", uk = "", jsToken = "", logid = "";
-
-  try {
-    const htmlRes = await axios.get(sharePage, {
-      timeout: 8000,
-      maxRedirects: 5,
-      responseType: 'text',
-      headers: { 
-        "User-Agent": UA, 
-        "Cookie": cookieStr, 
-        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8" 
+  
+  const domains = [
+    "www.teraboxapp.com",
+    "www.1024tera.com",
+    "www.terabox.com",
+    "www.teraboxlink.com",
+    "www.momotera.com",
+    "www.mihaterabox.com"
+  ];
+  
+  let html = "";
+  let successDomain = "www.teraboxapp.com";
+  
+  for (const domain of domains) {
+    const sharePage = `https://${domain}/sharing/link?surl=${shorturl}`;
+    try {
+      console.log(`[Parser] Attempting HTML fetch from: ${domain}`);
+      const htmlRes = await axios.get(sharePage, {
+        timeout: 6000,
+        headers: { 
+          "User-Agent": UA, 
+          "Cookie": cookieStr, 
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" 
+        }
+      });
+      const tempHtml = htmlRes.data;
+      if (tempHtml && !tempHtml.includes("need verify") && !tempHtml.includes("errno")) {
+        html = tempHtml;
+        successDomain = domain;
+        console.log(`[Parser] HTML fetch SUCCESS from domain: ${domain}`);
+        break;
       }
-    });
-    const html = htmlRes.data;
-
-    // Extract jsToken
-    const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
-    const fn2 = html.match(/fn\("([^"]+)"\)/);
-    if (fn1) jsToken = fn1[1];
-    else if (fn2) jsToken = fn2[1];
-
-    logid = findBetween(html, "dp-logid=", "&") || "";
-    if (!logid) { const m = html.match(/dp-logid=([^&"'\s]+)/); if (m) logid = m[1]; }
-
-    // Robust og:image match
-    const ogMatch = html.match(/<meta[^>]*property=['"]og:image['"][^>]*content=['"]([^'"]*)['"]/) ||
-                    html.match(/<meta[^>]*content=['"]([^'"]*)['"][^>]*property=['"]og:image['"]/) ||
-                    html.match(/<meta property="og:image" content="(.*?)"/);
-    if (ogMatch) {
-      try {
-        const u = new URL(ogMatch[1].replace(/&amp;/g, '&'));
-        sign = u.searchParams.get("sign") || "";
-        timestamp = u.searchParams.get("time") || "";
-        uk = u.searchParams.get("vuk") || "";
-      } catch (_) {}
+      console.warn(`[Parser] Domain ${domain} returned verification page or empty response`);
+    } catch (htmlErr) {
+      console.warn(`[Parser] Failed to fetch HTML from domain ${domain}: ${htmlErr.message}`);
     }
-    console.log(`[Parser] HTML extracted: jsToken=${jsToken ? 'YES' : 'NO'}, sign=${sign ? 'YES' : 'NO'}, uk=${uk}`);
-  } catch (htmlErr) {
-    console.warn(`[Parser] Failed to get share page HTML: ${htmlErr.message}`);
   }
 
+  if (!html) {
+    throw new Error("Failed to fetch share page HTML from all domains");
+  }
+
+  // Extract jsToken
+  const fn1 = html.match(/fn%28%22([^%]+)%22%29/);
+  const fn2 = html.match(/fn\("([^"]+)"\)/);
+  if (fn1) jsToken = fn1[1];
+  else if (fn2) jsToken = fn2[1];
+
+  logid = findBetween(html, "dp-logid=", "&") || "";
+  if (!logid) { const m = html.match(/dp-logid=([^&"'\s]+)/); if (m) logid = m[1]; }
+
+  // og:image match
+  const ogMatch = html.match(/<meta[^>]*property=['"]og:image['"][^>]*content=['"]([^'"]*)['"]/) ||
+                  html.match(/<meta[^>]*content=['"]([^'"]*)['"][^>]*property=['"]og:image['"]/) ||
+                  html.match(/<meta property="og:image" content="(.*?)"/);
+  if (ogMatch) {
+    try {
+      const u = new URL(ogMatch[1].replace(/&amp;/g, '&'));
+      sign = u.searchParams.get("sign") || "";
+      timestamp = u.searchParams.get("time") || "";
+      uk = u.searchParams.get("vuk") || "";
+    } catch (_) {}
+  }
+  console.log(`[Parser] HTML extracted: jsToken=${jsToken ? 'YES' : 'NO'}, sign=${sign ? 'YES' : 'NO'}, uk=${uk}`);
+
   // Fetch share list
-  let listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  let listUrl = `https://${successDomain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
   if (logid) listUrl += `&dp-logid=${encodeURIComponent(logid)}`;
 
   const listRes = await axios.get(listUrl, {
     timeout: 8000,
-    headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+    headers: { 
+      "User-Agent": UA, 
+      "Cookie": cookieStr, 
+      "Referer": `https://${successDomain}/sharing/link?surl=${shorturl}`, 
+      "Accept": "application/json" 
+    }
   });
 
   const listErrno = listRes.data.errno ?? listRes.data.code ?? -1;
@@ -232,7 +262,8 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
     uk: ukVal,
     sign,
     timestamp: tsVal,
-    file_dlink: file.dlink || null
+    file_dlink: file.dlink || null,
+    successDomain
   };
 }
 
@@ -241,7 +272,8 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA, sharePage) {
  * or direct /share/download API requests (Strategy 2).
  */
 async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl) {
-  const { title, size, thumbnail, fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal, file_dlink } = metadata;
+  const { title, size, thumbnail, fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal, file_dlink, successDomain } = metadata;
+  const targetDomain = successDomain || "www.teraboxapp.com";
 
   // If dlink already in list response (for some premium files/environments)
   if (file_dlink) {
@@ -279,14 +311,19 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
 
   // Strategy 2: Try direct /share/download call (if worker failed or not configured)
   if (sign && shareid && ukVal && fid) {
-    console.log(`[Parser] Trying direct /share/download...`);
+    console.log(`[Parser] Trying direct /share/download via ${targetDomain}...`);
     try {
-      const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+      const dlUrl = `https://${targetDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
       const dlRes = await axios.get(dlUrl, {
         timeout: 8000,
         maxRedirects: 0,
         validateStatus: (s) => true,
-        headers: { "User-Agent": UA, "Cookie": cookieStr, "Referer": sharePage, "Accept": "application/json" }
+        headers: { 
+          "User-Agent": UA, 
+          "Cookie": cookieStr, 
+          "Referer": `https://${targetDomain}/sharing/link?surl=${shorturl}`, 
+          "Accept": "application/json" 
+        }
       });
 
       if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
@@ -498,7 +535,7 @@ async function parseTeraBoxLink(shareUrl, ndus) {
   } else {
     // If not cached, try to fetch metadata locally and resolve
     try {
-      metadata = await fetchMetadataLocally(shorturl, cookieStr, UA, sharePage);
+      metadata = await fetchMetadataLocally(shorturl, cookieStr, UA);
       // Cache immediately upon successful fetch
       metadataCache.set(cacheKey, { data: metadata, expiry: Date.now() + 60 * 60 * 1000 });
 
@@ -609,6 +646,9 @@ function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId
 
   if (ndus) payloadObj.ndus = ndus;
   if (videoId) payloadObj.videoId = videoId;
+  if (protocol && host) {
+    payloadObj.backendUrl = `${protocol}://${host}`;
+  }
 
   const tokenPayload = JSON.stringify(payloadObj);
   const token = encryptStreamToken(tokenPayload);

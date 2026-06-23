@@ -308,27 +308,52 @@ async function resolveShareLink(shorturl, ndus) {
     return null;
   };
 
-  // Step 1: Fetch the share page HTML from teraboxapp.com (works from CF edge)
-  const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${shorturl}`;
+  // Step 1: Fetch the share page HTML from rotated domains to bypass IP blocks & bot checks
+  const domains = [
+    "www.teraboxapp.com",
+    "www.1024tera.com",
+    "www.terabox.com",
+    "www.teraboxlink.com",
+    "www.momotera.com",
+    "www.mihaterabox.com"
+  ];
+
   let html = "";
-  try {
-    const htmlRes = await fetch(sharePage, {
-      headers: {
-        "User-Agent": UA,
-        "Cookie": cookieStr,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-      },
-      redirect: "follow"
-    });
-    html = await htmlRes.text();
-  } catch (htmlErr) {
-    console.warn("[Worker] Failed to fetch share page HTML:", htmlErr.message);
+  let successDomain = "www.teraboxapp.com";
+
+  for (const domain of domains) {
+    const sharePage = `https://${domain}/sharing/link?surl=${shorturl}`;
+    try {
+      console.log(`[Worker] Attempting HTML fetch from domain: ${domain}`);
+      const htmlRes = await fetch(sharePage, {
+        headers: {
+          "User-Agent": UA,
+          "Cookie": cookieStr,
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        redirect: "follow",
+        signal: AbortSignal.timeout(6000)
+      });
+      const tempHtml = await htmlRes.text();
+      if (tempHtml && !tempHtml.includes("need verify") && !tempHtml.includes("errno")) {
+        html = tempHtml;
+        successDomain = domain;
+        console.log(`[Worker] HTML successfully fetched from domain: ${domain}`);
+        break;
+      } else {
+        console.warn(`[Worker] Domain ${domain} returned verification page or error payload.`);
+      }
+    } catch (htmlErr) {
+      console.warn(`[Worker] Failed to fetch HTML from domain ${domain}:`, htmlErr.message);
+    }
   }
 
-  // If HTML contains "need verify" JSON error or is empty, try legacy proxy directly
+  const sharePage = `https://${successDomain}/sharing/link?surl=${shorturl}`;
+
+  // If HTML is empty or blocked across all domains, try legacy proxy directly
   if (!html || html.includes("need verify") || html.includes("errno")) {
-    console.warn("[Worker] HTML blocked or need verify. Swapping to legacy proxy...");
+    console.warn("[Worker] All domains blocked or require verification. Swapping to legacy proxy...");
     const legacyResult = await tryLegacyProxy();
     if (legacyResult) return legacyResult;
   }
@@ -353,7 +378,7 @@ async function resolveShareLink(shorturl, ndus) {
   }
 
   // Step 2: Get share list — works on CF edge (errno: 0), no jsToken needed for basic data
-  let listUrl = `https://www.teraboxapp.com/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+  let listUrl = `https://${successDomain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
   if (jsToken) listUrl += `&web=1&channel=0&jsToken=${encodeURIComponent(jsToken)}`;
 
   let listData = null;
@@ -408,7 +433,7 @@ async function resolveShareLink(shorturl, ndus) {
 
   // Step 3: Get dlink via /share/download (works from CF edge with valid sign)
   if (sign && shareid && ukVal && fid) {
-    const dlUrl = `https://www.teraboxapp.com/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+    const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
 
     try {
       const dlRes = await fetch(dlUrl, {
@@ -606,12 +631,13 @@ export default {
       let ndus = decrypted.ndus;
       const rawUrl = decrypted.rawUrl;
       const videoId = decrypted.videoId;
+      const backendUrl = decrypted.backendUrl; // Dynamic backend url passed by the API
 
       // Helper function to force re-resolve the raw URL on the Vercel backend
       const forceResolveRawUrl = async () => {
         if (!rawUrl) throw new Error("No rawUrl available to re-resolve");
         console.log("[Worker] Force re-resolving raw URL:", rawUrl);
-        const backendHost = "https://tera-stream-backend.vercel.app";
+        const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
         let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}&forceRefresh=true`;
         if (videoId) {
           resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
@@ -650,7 +676,7 @@ export default {
 
           // ── STEP 2: If CF-edge failed, fall back to Vercel resolve-internal (full cookie rotation pool) ──
           if (!edgeResolved) {
-            const backendHost = "https://tera-stream-backend.vercel.app";
+            const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
             let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
             if (videoId) {
               resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
