@@ -750,7 +750,11 @@ export default {
 
           let { response, finalUrl } = await resolveUrl(targetUrl, teraH);
           
-          let probeFailed = !response || response.status >= 400 || await isResponseErrorJson(response);
+          const contentType = response?.headers.get("content-type") || "";
+          let probeFailed = !response || response.status >= 400 || 
+                            contentType.includes("text/html") || 
+                            contentType.includes("application/json") || 
+                            await isResponseErrorJson(response);
           if (probeFailed && rawUrl) {
             console.warn(`[Worker] Probe request failed. Retrying with fresh link...`);
             try {
@@ -766,7 +770,11 @@ export default {
             }
           }
 
-          let finalProbeFailed = !response || response.status >= 400 || await isResponseErrorJson(response);
+          const finalContentType = response?.headers.get("content-type") || "";
+          let finalProbeFailed = !response || response.status >= 400 || 
+                                 finalContentType.includes("text/html") || 
+                                 finalContentType.includes("application/json") || 
+                                 await isResponseErrorJson(response);
           if (finalProbeFailed) {
             return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
               status: 503,

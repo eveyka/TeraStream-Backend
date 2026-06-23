@@ -496,8 +496,10 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     try {
       console.log(`[Parser] Strategy 1: Using Custom Edge Proxy for SUPERFAST resolution...`);
       const result = await resolveWithCustomProxy(shorturl, ndus, customProxy);
-      // Cache for future requests
-      metadataCache.set(cacheKey, { data: result, expiry: Date.now() + 60 * 60 * 1000 });
+      // Cache for future requests (do NOT cache the dynamic dlink)
+      const cacheData = { ...result };
+      delete cacheData.dlink;
+      metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
       return result;
     } catch (err) {
       console.warn(`[Parser] Custom Edge Proxy failed: ${err.message}. Falling back to local resolution...`);
@@ -542,8 +544,10 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     // If not cached, try to fetch metadata locally and resolve
     try {
       metadata = await fetchMetadataLocally(shorturl, cookieStr, UA);
-      // Cache immediately upon successful fetch
-      metadataCache.set(cacheKey, { data: metadata, expiry: Date.now() + 60 * 60 * 1000 });
+      // Cache immediately upon successful fetch (do NOT cache the direct link)
+      const cacheData = { ...metadata };
+      delete cacheData.file_dlink;
+      metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
 
       return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
     } catch (err) {

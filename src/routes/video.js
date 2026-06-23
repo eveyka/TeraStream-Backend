@@ -224,9 +224,10 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: finalThumbnailUrl,
-        streamUrl: proxyStreamUrl,
+        streamUrl: parsedData.dlink || proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
-        dlink: downloadLink
+        dlink: parsedData.dlink || downloadLink,
+        activeCookie: activeCookie
       }
     });
   } catch (error) {
@@ -1070,7 +1071,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-      streamUrl: proxyStreamUrl,
+      streamUrl: freshDlink || proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink, // return resolved direct link for downloader or native players
       activeCookie: resolvedCookie,
