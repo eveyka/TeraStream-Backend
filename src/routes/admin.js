@@ -26,7 +26,7 @@ async function getActiveCookies() {
 
 async function getSystemNdusCookie() {
   const cookies = await getActiveCookies();
-  const active = cookies.filter(c => c.status === 'active' && (!c.cookieType || c.cookieType === 'normal'));
+  const active = cookies.filter(c => c.status === 'active');
   if (active.length > 0) {
     const idx = Math.floor(Math.random() * active.length);
     return active[idx].value;
@@ -37,34 +37,9 @@ async function getSystemNdusCookie() {
 async function selectActiveCookie(user, options = {}) {
   const cookies = await getActiveCookies();
   const active = cookies.filter(c => c.status === 'active');
-  
   if (active.length === 0) return '';
-  
-  const isPremium = user && (
-    user.role === 'premium' || 
-    user.role === 'admin' || 
-    (user.premiumPlan && user.premiumPlan.status === 'active')
-  );
-  
-  let targetCookies = [];
-  
-  if (options.isPaste) {
-    targetCookies = active.filter(c => c.cookieType === 'premium');
-    if (targetCookies.length === 0) {
-      targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
-    }
-  } else {
-    if (isPremium) {
-      targetCookies = active.filter(c => c.cookieType === 'premium');
-    } else {
-      targetCookies = active.filter(c => !c.cookieType || c.cookieType === 'normal');
-    }
-  }
-  
-  if (targetCookies.length === 0) return '';
-  
-  const idx = Math.floor(Math.random() * targetCookies.length);
-  return targetCookies[idx].value;
+  const idx = Math.floor(Math.random() * active.length);
+  return active[idx].value;
 }
 
 // Export getters and helpers so video.js can import and use them

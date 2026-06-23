@@ -58,41 +58,16 @@ function getProtocol(req) {
   return req.headers['x-forwarded-proto'] || req.protocol || 'https';
 }
 
-const parseCache = new Map();
-
-// Periodic cleanup of expired cache entries (every 10 minutes)
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, val] of parseCache.entries()) {
-    if (now > val.expiry) {
-      parseCache.delete(key);
-    }
-  }
-}, 10 * 60 * 1000);
-
 /**
  * Resolves a TeraBox link using a rotation pool of active cookies.
  * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
  */
 async function parseWithCookieRotation(url, reqCookie = null, user = null, options = {}) {
-  const cacheKey = `${url}_${reqCookie || ''}`;
-  if (!options.forceRefresh) {
-    const cached = parseCache.get(cacheKey);
-    if (cached && Date.now() < cached.expiry) {
-      console.log(`[Cache] Returning in-memory cached resolved data for key: ${cacheKey}`);
-      return cached.data;
-    }
-  } else {
-    console.log(`[Cache] Bypassing in-memory cache due to forceRefresh.`);
-  }
-
   // If the request explicitly provides a custom cookie (e.g. user overrides via headers/body)
   if (reqCookie) {
     console.log(`[Cookies] Parsing with request-provided custom cookie`);
     const parsedData = await parseTeraBoxLink(url, reqCookie);
-    const result = { parsedData, activeCookie: reqCookie };
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 }); // 3 hours cache
-    return result;
+    return { parsedData, activeCookie: reqCookie };
   }
 
   const allCookies = await getActiveCookies();
@@ -108,55 +83,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
     const parsedData = await parseTeraBoxLink(url, '');
-    const result = { parsedData, activeCookie: '' };
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
-    return result;
-  }
-
-  const isPremium = user && (
-    user.role === 'premium' || 
-    user.role === 'admin' || 
-    (user.premiumPlan && user.premiumPlan.status === 'active')
-  );
-
-  let primaryPool = [];
-  let secondaryPool = [];
-
-  if (options.isPaste) {
-    // ── URL se play (paste mode) ──────────────────────────────────────────────
-    // ALL users (logged-in or guest): 1st preference = Premium cookies rotation.
-    // If ALL premium cookies fail → fallback to Normal cookies.
-    primaryPool   = activeCookies.filter(c => c.cookieType === 'premium');
-    secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
-
-    // If no premium cookies exist at all, promote normal as primary (no secondary)
-    if (primaryPool.length === 0) {
-      primaryPool   = secondaryPool;
-      secondaryPool = [];
-    }
-  } else {
-    // ── Saved / Viral-section video ──────────────────────────────────────────
-    // Normal / Guest users  → 1st: Normal cookies → fallback: Premium cookies
-    // Premium / Admin users → 1st: Premium cookies → fallback: Normal cookies
-    if (isPremium) {
-      primaryPool   = activeCookies.filter(c => c.cookieType === 'premium');
-      secondaryPool = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
-    } else {
-      primaryPool   = activeCookies.filter(c => !c.cookieType || c.cookieType === 'normal');
-      secondaryPool = activeCookies.filter(c => c.cookieType === 'premium');
-    }
-
-    // If the preferred pool is empty, promote secondary to primary
-    if (primaryPool.length === 0) {
-      console.warn(`[Cookies] Primary ${isPremium ? 'Premium' : 'Normal'} pool is empty. Promoting fallback pool.`);
-      primaryPool   = secondaryPool;
-      secondaryPool = [];
-    }
-  }
-
-  if (primaryPool.length === 0) {
-    console.warn(`[Cookies] No active cookies found in any pool.`);
-    throw new Error(`No active cookies available. Please contact administrator.`);
+    return { parsedData, activeCookie: '' };
   }
 
   const executePool = async (pool, poolName) => {
@@ -224,41 +151,11 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return await Promise.any(promises);
   };
 
-  // ── Primary pool execution ─────────────────────────────────────────────────
-  const primaryLabel = options.isPaste
-    ? 'Premium-Pref'
-    : isPremium ? 'Premium' : 'Normal';
-
   try {
-    const result = await executePool(primaryPool, primaryLabel);
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
+    const result = await executePool(activeCookies, 'Active-Cookies');
     return result;
-  } catch (primaryError) {
-    // ── Fallback pool execution ──────────────────────────────────────────────
-    if (secondaryPool.length > 0) {
-      const fallbackLabel = options.isPaste
-        ? 'Normal-Fallback'
-        : isPremium ? 'Normal-Fallback' : 'Premium-Fallback';
-
-      const fallbackReason = options.isPaste
-        ? 'All Premium cookies failed for pasted URL.'
-        : isPremium
-          ? 'All Premium cookies failed for Premium user. Trying Normal pool...'
-          : 'All Normal cookies failed for Normal user. Trying Premium pool...';
-
-      console.warn(`[Cookies] ${fallbackReason}`);
-      try {
-        const result = await executePool(secondaryPool, fallbackLabel);
-        parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
-        return result;
-      } catch (secondaryError) {
-        throw new Error(
-          `All active cookies (${primaryLabel} + ${fallbackLabel} pools) failed to resolve the TeraBox link.`
-        );
-      }
-    }
-
-    throw new Error(`All active ${primaryLabel} cookies failed to resolve the TeraBox link.`);
+  } catch (error) {
+    throw new Error(`All active cookies failed to resolve the TeraBox link.`);
   }
 }
 
@@ -470,55 +367,10 @@ router.get('/stream', async (req, res) => {
 
       // On-the-fly resolution from Raw URL if dlink is not present in token
       if (!dlink && rawUrl) {
-        let cachedDlink = null;
-        let cachedCookie = null;
-
-        if (videoId) {
-          try {
-            const videoDoc = await db.collection('videos').doc(videoId).get();
-            if (videoDoc.exists) {
-              const videoData = videoDoc.data();
-              const resolvedAt = videoData.resolvedAt?._seconds 
-                ? new Date(videoData.resolvedAt._seconds * 1000) 
-                : videoData.resolvedAt 
-                  ? new Date(videoData.resolvedAt) 
-                  : null;
-              const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-              const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
-
-              if (isCacheValid && videoData.dlink) {
-                console.log(`[Video Proxy Cache] Hit Firestore cache for video ${videoId}`);
-                cachedDlink = videoData.dlink;
-                cachedCookie = videoData.activeCookie || ndus;
-              }
-            }
-          } catch (dbErr) {
-            console.error(`[Video Proxy Cache] Failed to check database cache:`, dbErr.message);
-          }
-        }
-
-        if (cachedDlink) {
-          dlink = cachedDlink;
-          ndus = cachedCookie;
-        } else {
-          console.log(`[Video Proxy] Resolving raw URL on-the-fly: ${rawUrl}`);
-          const resolved = await parseWithCookieRotation(rawUrl, ndus, req.user);
-          dlink = resolved.parsedData.dlink;
-          ndus = resolved.activeCookie || ndus;
-
-          // Asynchronously update Firestore database cache
-          if (videoId) {
-            db.collection('videos').doc(videoId).update({
-              dlink: dlink,
-              activeCookie: ndus,
-              uk: resolved.parsedData.uk || "",
-              shareid: resolved.parsedData.shareid || "",
-              sign: resolved.parsedData.sign || "",
-              timestamp: resolved.parsedData.timestamp || "",
-              resolvedAt: new Date()
-            }).catch(e => console.error('[Video Proxy] Failed to update resolved cache:', e.message));
-          }
-        }
+        console.log(`[Video Proxy] Resolving raw URL on-the-fly: ${rawUrl}`);
+        const resolved = await parseWithCookieRotation(rawUrl, ndus, req.user);
+        dlink = resolved.parsedData.dlink;
+        ndus = resolved.activeCookie || ndus;
       }
     } catch (err) {
       console.error('[Video Proxy] Token decryption/resolution failed:', err.message);
@@ -576,19 +428,6 @@ router.get('/stream', async (req, res) => {
               const freshCookie = resolved.activeCookie || ndus;
 
               console.log(`[Video Proxy] Successfully re-resolved. Retrying proxy stream...`);
-
-              // Asynchronously update Firestore database cache
-              if (videoId) {
-                db.collection('videos').doc(videoId).update({
-                  dlink: freshDlink,
-                  activeCookie: freshCookie,
-                  uk: resolved.parsedData.uk || "",
-                  shareid: resolved.parsedData.shareid || "",
-                  sign: resolved.parsedData.sign || "",
-                  timestamp: resolved.parsedData.timestamp || "",
-                  resolvedAt: new Date()
-                }).catch(e => console.error('[Video Proxy] Failed to update resolved cache on retry:', e.message));
-              }
 
               // Update headers with fresh cookie
               if (freshCookie) {
@@ -753,18 +592,6 @@ router.get('/stream', async (req, res) => {
             .then((resolved) => {
               const freshDlink = resolved.parsedData.dlink;
               const freshCookie = resolved.activeCookie || ndus;
-
-              if (videoId) {
-                db.collection('videos').doc(videoId).update({
-                  dlink: freshDlink,
-                  activeCookie: freshCookie,
-                  uk: resolved.parsedData.uk || "",
-                  shareid: resolved.parsedData.shareid || "",
-                  sign: resolved.parsedData.sign || "",
-                  timestamp: resolved.parsedData.timestamp || "",
-                  resolvedAt: new Date()
-                }).catch(e => console.error('[Video Proxy] Failed to update resolved cache on retry:', e.message));
-              }
 
               if (freshCookie) {
                 headers['Cookie'] = `ndus=${freshCookie}; lang=en;`;
@@ -1503,52 +1330,8 @@ router.get('/resolve-internal', async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'url is required' });
   }
 
-  // 1. Try checking Firestore database cache first if videoId is provided and forceRefresh is not requested
-  if (videoId && !forceRefresh) {
-    try {
-      const videoDoc = await db.collection('videos').doc(videoId).get();
-      if (videoDoc.exists) {
-        const videoData = videoDoc.data();
-        const resolvedAt = videoData.resolvedAt?._seconds 
-          ? new Date(videoData.resolvedAt._seconds * 1000) 
-          : videoData.resolvedAt 
-            ? new Date(videoData.resolvedAt) 
-            : null;
-        const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-        const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
-
-        if (isCacheValid && videoData.dlink) {
-          console.log(`[Resolve Internal Cache] Hit Firestore cache for video ${videoId}`);
-          return res.json({
-            status: 'success',
-            dlink: videoData.dlink,
-            activeCookie: videoData.activeCookie || ''
-          });
-        }
-      }
-    } catch (dbErr) {
-      console.error(`[Resolve Internal Cache] Failed to check Firestore cache for video ${videoId}:`, dbErr.message);
-    }
-  }
-
   try {
     const { parsedData, activeCookie } = await parseWithCookieRotation(url, null, null, { forceRefresh });
-    
-    // 2. Cache the resolved result in Firestore database (asynchronously in background)
-    if (videoId) {
-      const updatePayload = {
-        dlink: parsedData.dlink,
-        activeCookie: activeCookie,
-        uk: parsedData.uk || "",
-        shareid: parsedData.shareid || "",
-        sign: parsedData.sign || "",
-        timestamp: parsedData.timestamp || "",
-        resolvedAt: new Date()
-      };
-      db.collection('videos').doc(videoId).update(updatePayload).catch(e => {
-        console.error(`[Resolve Internal Cache] Failed to save resolved cache in Firestore:`, e.message);
-      });
-    }
 
     res.json({
       status: 'success',
@@ -1602,58 +1385,10 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
-    // Check Firestore cache before resolving
-    const isCustomCookie = !!req.headers['x-terabox-cookie'];
-    let freshParsed;
-    let activeCookie = activeNdus;
-
-    const resolvedAt = videoData.resolvedAt?._seconds 
-      ? new Date(videoData.resolvedAt._seconds * 1000) 
-      : videoData.resolvedAt 
-        ? new Date(videoData.resolvedAt) 
-        : null;
-    const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-    const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
-
-    if (!isCustomCookie && isCacheValid && videoData.dlink && videoData.activeCookie) {
-      console.log(`[HLS Playlist Cache] Hit Firestore cache for video ${id}`);
-      activeCookie = videoData.activeCookie;
-      freshParsed = {
-        title: videoData.title,
-        size: videoData.size,
-        thumbnail: videoData.thumbnail,
-        dlink: videoData.dlink,
-        shortUrl: videoData.shortUrl,
-        fs_id: videoData.fs_id,
-        jsToken: videoData.jsToken || "",
-        logid: videoData.logid || "",
-        shareid: videoData.shareid || "",
-        uk: videoData.uk || "",
-        sign: videoData.sign || "",
-        timestamp: videoData.timestamp || ""
-      };
-    } else {
-      console.log(`[HLS Playlist] Cache miss or custom cookie. Resolving fresh link...`);
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
-      freshParsed = resolved.parsedData;
-      activeCookie = resolved.activeCookie;
-
-      // Update cache in Firestore asynchronously in background (only if no custom cookie is used)
-      if (!isCustomCookie) {
-        const updatePayload = {
-          dlink: freshParsed.dlink,
-          activeCookie: activeCookie,
-          uk: freshParsed.uk || "",
-          shareid: freshParsed.shareid || "",
-          sign: freshParsed.sign || "",
-          timestamp: freshParsed.timestamp || "",
-          resolvedAt: new Date()
-        };
-        db.collection('videos').doc(id).update(updatePayload).catch(e => {
-          console.error(`[HLS Playlist Cache] Failed to save resolved cache in Firestore:`, e.message);
-        });
-      }
-    }
+    console.log(`[HLS Playlist] Resolving fresh link...`);
+    const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+    const freshParsed = resolved.parsedData;
+    const activeCookie = resolved.activeCookie;
 
     const host = req.get('host');
     const protocol = getProtocol(req);
