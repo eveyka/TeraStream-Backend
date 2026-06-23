@@ -483,18 +483,6 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     } catch (err) {
       console.warn(`[Parser] Custom Edge Proxy failed: ${err.message}. Falling back to local resolution...`);
       proxyResolveError = err;
-      
-      const errMsg = err.message.toLowerCase();
-      const isCookieErr = errMsg.includes('need verify') || 
-                          errMsg.includes('session expired') || 
-                          errMsg.includes('400310') || 
-                          errMsg.includes('4000020') || 
-                          errMsg.includes('460020') || 
-                          errMsg.includes('-6') || 
-                          errMsg.includes('-9');
-      if (isCookieErr) {
-        throw err;
-      }
     }
   }
 
@@ -506,18 +494,6 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     } catch (err) {
       console.warn(`[Parser] Cached metadata resolution failed: ${err.message}. Trying legacy proxy fallback...`);
       localResolveError = err;
-      
-      const errMsg = err.message.toLowerCase();
-      const isCookieErr = errMsg.includes('need verify') || 
-                          errMsg.includes('session expired') || 
-                          errMsg.includes('400310') || 
-                          errMsg.includes('4000020') || 
-                          errMsg.includes('460020') || 
-                          errMsg.includes('-6') || 
-                          errMsg.includes('-9');
-      if (isCookieErr) {
-        throw err;
-      }
     }
   } else {
     // If not cached, try to fetch metadata locally and resolve
@@ -532,18 +508,6 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     } catch (err) {
       console.warn(`[Parser] Local metadata fetch/resolution failed: ${err.message}. Trying legacy proxy fallback...`);
       localResolveError = err;
-      
-      const errMsg = err.message.toLowerCase();
-      const isCookieErr = errMsg.includes('need verify') || 
-                          errMsg.includes('session expired') || 
-                          errMsg.includes('400310') || 
-                          errMsg.includes('4000020') || 
-                          errMsg.includes('460020') || 
-                          errMsg.includes('-6') || 
-                          errMsg.includes('-9');
-      if (isCookieErr) {
-        throw err;
-      }
     }
   }
 
