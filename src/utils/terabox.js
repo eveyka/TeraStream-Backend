@@ -1,5 +1,6 @@
 const axios = require('axios');
 const crypto = require('crypto');
+const { selectWorkerUrl } = require('./workerPool');
 
 const metadataCache = new Map();
 
@@ -465,7 +466,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
     throw new Error("Invalid TeraBox share link format. Make sure it contains /s/ or surl=");
   }
 
-  const customProxy = process.env.STREAM_PROXY_URL || '';
+  const customProxy = options.workerUrl || selectWorkerUrl();
   const cookieStr = `ndus=${ndus || ''}; lang=en;`;
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
   const sharePage = `https://www.teraboxapp.com/sharing/link?surl=${shorturl}`;
@@ -630,7 +631,7 @@ function decryptStreamToken(token) {
 /**
  * Builds a secure streaming proxy URL. Supports both direct dlinks and raw share URLs.
  */
-function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId = null, rawUrl = null) {
+function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId = null, rawUrl = null, workerUrl = null) {
   const cleanUrl = dlinkOrRawUrl ? dlinkOrRawUrl.trim().replace(/[\r\n\t]/g, '') : '';
   const isRaw = cleanUrl && (
     cleanUrl.includes('/s/') || 
@@ -662,7 +663,7 @@ function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId
     .replace(/\s+/g, '-');        // replace spaces with hyphens
   const fileName = encodeURIComponent(cleanTitle);
 
-  const customStreamProxy = process.env.STREAM_PROXY_URL || '';
+  const customStreamProxy = workerUrl || selectWorkerUrl();
   let streamBaseUrl = `${protocol}://${host}/api/video/stream`;
   if (customStreamProxy) {
     streamBaseUrl = customStreamProxy.replace(/\/$/, '');

@@ -8,6 +8,7 @@ const { checkApiKey } = require('../middleware/apiKey');
 const { parseTeraBoxLink, buildProxyStreamUrl, buildThumbnailUrl } = require('../utils/terabox');
 const { uploadFromUrlToR2, getR2PublicUrl } = require('../utils/r2');
 const { parseWithCookieRotation } = require('./video');
+const { selectWorkerUrl } = require('../utils/workerPool');
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -297,13 +298,14 @@ router.get('/parse', checkApiKey, async (req, res) => {
   }
 
   try {
-    const { parsedData, activeCookie } = await parseWithCookieRotation(url);
+    const workerUrl = selectWorkerUrl();
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, null, null, { workerUrl });
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = req.protocol;
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title);
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, null, null, workerUrl);
 
     // Upload thumbnail immediately to Cloudflare R2
     const r2Key = `thumbnails/${videoId}.jpg`;

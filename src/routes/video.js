@@ -6,6 +6,7 @@ const https = require('https');
 const http = require('http');
 const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl, encryptStreamToken } = require('../utils/terabox');
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
+const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
@@ -173,7 +174,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
 
   try {
-    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user, { isPaste: true });
+    const workerUrl = selectWorkerUrl();
+    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user, { isPaste: true, workerUrl });
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
@@ -185,7 +187,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     // Build the secure streaming proxy URL (with token and filename)
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url);
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
     // Upload thumbnail immediately to Cloudflare R2
@@ -1051,9 +1053,9 @@ router.get('/details', checkAuth(false), async (req, res) => {
     let freshDlink = "";
     let resolvedCookie = activeNdus;
     let freshParsed = null;
-    
+    const workerUrl = selectWorkerUrl();
     try {
-      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user, { forceRefresh: forceRefresh === 'true' });
+      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
       resolvedCookie = resolved.activeCookie || activeNdus;
@@ -1061,7 +1063,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);
     }
 
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl);
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
     // Return the dynamically generated video details immediately

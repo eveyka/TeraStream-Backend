@@ -1,5 +1,6 @@
 const axios = require('axios');
 const { encryptStreamToken } = require('./terabox');
+const { selectWorkerUrl } = require('./workerPool');
 
 /**
  * Generates HLS Master Playlist containing variants for different qualities.
@@ -43,7 +44,7 @@ async function fetchAndRewritePlaylist(videoData, quality, activeNdus, protocol,
   const teraStreamingUrl = `https://www.terabox.com/share/streaming?app_id=250528&shorturl=${shortUrl}&uk=${uk}&shareid=${shareid}&fid=${fs_id}&type=${quality}&timestamp=${timestamp}&sign=${encodeURIComponent(sign)}&channel=0&clienttype=0&web=1`;
 
   // Determine proxy configuration
-  const customProxy = process.env.STREAM_PROXY_URL || '';
+  const customProxy = selectWorkerUrl();
   let streamBaseUrl = `${protocol}://${host}/api/video/stream`;
   let finalFetchUrl = teraStreamingUrl;
 
