@@ -17,7 +17,7 @@
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 512 * 1024;           // 512 KB — ultra-small first chunk for hyper speed playback start
 const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
-const CACHE_TTL         = 12600;                 // 3.5 hours (TeraBox link validity)
+const CACHE_TTL         = 10800;                 // 3 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -66,6 +66,19 @@ function cleanCacheKey(rawUrl) {
     }
     return rawUrl;
   } catch (_) { return rawUrl; }
+}
+
+/** Check if a response contains a TeraBox JSON error (even with status 200). */
+async function isResponseErrorJson(response) {
+  if (!response) return false;
+  try {
+    const clone = response.clone();
+    const text = await clone.text();
+    if (text.includes("errno") && (text.includes("need verify") || text.includes("400310") || text.includes("460020"))) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
 }
 
 /** Follow TeraBox redirects manually so Cookie/Referer headers are preserved. */
@@ -157,7 +170,7 @@ async function getMetadataWithCache(dlink, baseHeaders) {
       await cache.put(cacheKey, new Response(JSON.stringify(result), {
         headers: {
           "Content-Type": "application/json",
-          "Cache-Control": "public, max-age=14400"
+          "Cache-Control": "public, max-age=10800"
         }
       }));
       console.log("[Metadata Cache] Cached resolved metadata.");
@@ -178,7 +191,7 @@ async function saveMetadataToCache(dlink, finalUrl, totalSize) {
     await cache.put(new Request(cacheKeyStr), new Response(JSON.stringify({ finalUrl, totalSize }), {
       headers: {
         "Content-Type": "application/json",
-        "Cache-Control": "public, max-age=14400"
+        "Cache-Control": "public, max-age=10800"
       }
     }));
     console.log("[Metadata Cache] Pre-cached metadata from initial request:", finalUrl);
@@ -765,8 +778,9 @@ export default {
 
           let { response, finalUrl } = await resolveUrl(targetUrl, teraH);
           
-          if (response && response.status >= 400 && rawUrl) {
-            console.warn(`[Worker] Probe request returned status ${response.status}. Retrying with fresh link...`);
+          let probeFailed = !response || response.status >= 400 || await isResponseErrorJson(response);
+          if (probeFailed && rawUrl) {
+            console.warn(`[Worker] Probe request failed. Retrying with fresh link...`);
             try {
               const fresh = await forceResolveRawUrl();
               dlink = fresh.dlink;
@@ -778,6 +792,14 @@ export default {
             } catch (retryErr) {
               console.error("[Worker] Probe fallback retry failed:", retryErr.message);
             }
+          }
+
+          let finalProbeFailed = !response || response.status >= 400 || await isResponseErrorJson(response);
+          if (finalProbeFailed) {
+            return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+              status: 503,
+              headers: corsHeaders({ "Content-Type": "application/json" })
+            });
           }
 
           const rh = new Headers(response.headers);
@@ -827,8 +849,9 @@ export default {
         teraH.set("Range", clientRange);
         let sr = await fetch(finalUrl, { headers: teraH });
         
-        if (sr.status >= 400 && rawUrl) {
-          console.warn(`[Worker] Small seek request returned status ${sr.status}. Retrying with fresh link...`);
+        let srFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
+        if (srFailed && rawUrl) {
+          console.warn(`[Worker] Small seek request failed. Retrying with fresh link...`);
           try {
             const fresh = await forceResolveRawUrl();
             dlink = fresh.dlink;
@@ -840,6 +863,14 @@ export default {
           } catch (retryErr) {
             console.error("[Worker] Small seek fallback retry failed:", retryErr.message);
           }
+        }
+
+        let finalSrFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
+        if (finalSrFailed) {
+          return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+            status: 503,
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
         }
 
         const srh = new Headers(sr.headers);
@@ -855,9 +886,10 @@ export default {
       initH.set("Range", `bytes=0-${FIRST_CHUNK_BYTES - 1}`);
       let { response: initRes, finalUrl } = await resolveUrl(dlink, initH);
 
-      // Check if expired / forbidden
-      if (initRes && initRes.status >= 400 && rawUrl) {
-        console.warn(`[Worker] Initial request returned status ${initRes.status}. Retrying with fresh link...`);
+      // Check if expired / forbidden / JSON error
+      let initFailed = !initRes || initRes.status >= 400 || await isResponseErrorJson(initRes);
+      if (initFailed && rawUrl) {
+        console.warn(`[Worker] Initial request failed. Retrying with fresh link...`);
         try {
           const fresh = await forceResolveRawUrl();
           dlink = fresh.dlink;
@@ -870,6 +902,14 @@ export default {
         } catch (retryErr) {
           console.error("[Worker] Fallback retry failed:", retryErr.message);
         }
+      }
+
+      let finalInitFailed = !initRes || initRes.status >= 400 || await isResponseErrorJson(initRes);
+      if (finalInitFailed) {
+        return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+          status: 503,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
       }
 
       let totalSize = 0;

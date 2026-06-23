@@ -91,7 +91,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     console.log(`[Cookies] Parsing with request-provided custom cookie`);
     const parsedData = await parseTeraBoxLink(url, reqCookie);
     const result = { parsedData, activeCookie: reqCookie };
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 }); // 3.5 hours cache
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 }); // 3 hours cache
     return result;
   }
 
@@ -109,7 +109,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
     const parsedData = await parseTeraBoxLink(url, '');
     const result = { parsedData, activeCookie: '' };
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 });
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
     return result;
   }
 
@@ -231,7 +231,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
 
   try {
     const result = await executePool(primaryPool, primaryLabel);
-    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 });
+    parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
     return result;
   } catch (primaryError) {
     // ── Fallback pool execution ──────────────────────────────────────────────
@@ -249,7 +249,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
       console.warn(`[Cookies] ${fallbackReason}`);
       try {
         const result = await executePool(secondaryPool, fallbackLabel);
-        parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3.5 * 60 * 60 * 1000 });
+        parseCache.set(cacheKey, { data: result, expiry: Date.now() + 3 * 60 * 60 * 1000 });
         return result;
       } catch (secondaryError) {
         throw new Error(
@@ -484,7 +484,7 @@ router.get('/stream', async (req, res) => {
                   ? new Date(videoData.resolvedAt) 
                   : null;
               const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-              const isCacheValid = cacheAge !== null && cacheAge < 3.5 * 60 * 60 * 1000;
+              const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
 
               if (isCacheValid && videoData.dlink) {
                 console.log(`[Video Proxy Cache] Hit Firestore cache for video ${videoId}`);
@@ -566,9 +566,8 @@ router.get('/stream', async (req, res) => {
         agent: activeAgent,
         timeout: 30000
       }, (proxyRes) => {
-        // Intercept play link expiry/failure (e.g. 403, 410) and fallback dynamically to re-resolving rawUrl
-        if (proxyRes.statusCode >= 400 && rawUrl && !isRetry) {
-          console.warn(`[Video Proxy] Proxy request to dlink failed with status ${proxyRes.statusCode}. Attempting transparent re-resolution of raw URL...`);
+        const triggerFallback = (statusCode = 503, reasonMsg = "error") => {
+          console.warn(`[Video Proxy] Intercepted stream failure (Reason: ${reasonMsg}, Status: ${statusCode}). Attempting transparent re-resolution of raw URL...`);
           currentProxyReq.destroy();
 
           parseWithCookieRotation(rawUrl, null, req.user, { forceRefresh: true })
@@ -601,9 +600,14 @@ router.get('/stream', async (req, res) => {
             .catch((err) => {
               console.error(`[Video Proxy] Re-resolution fallback failed:`, err.message);
               if (!res.headersSent) {
-                res.status(proxyRes.statusCode).send(`Stream proxy error: ${proxyRes.statusCode} (fallback failed: ${err.message})`);
+                res.status(statusCode).send(`Stream proxy error: ${statusCode} (fallback failed: ${err.message})`);
               }
             });
+        };
+
+        // Intercept play link expiry/failure (e.g. 403, 410) and fallback dynamically to re-resolving rawUrl
+        if (proxyRes.statusCode >= 400 && rawUrl && !isRetry) {
+          triggerFallback(proxyRes.statusCode, `Status code ${proxyRes.statusCode}`);
           return;
         }
 
@@ -616,6 +620,96 @@ router.get('/stream', async (req, res) => {
           console.log(`[Video Proxy] Redirect ${redirectCount + 1} to: ${nextUrl}`);
           currentProxyReq.destroy();
           return startProxy(nextUrl, redirectCount + 1, isRetry);
+        }
+
+        // Intercept fake 200 OK responses with JSON error payload
+        if (proxyRes.statusCode === 200 || proxyRes.statusCode === 206) {
+          let dataHandled = false;
+
+          const onData = (chunk) => {
+            if (dataHandled) return;
+            dataHandled = true;
+            proxyRes.off('end', onEnd);
+
+            const str = chunk.toString('utf8', 0, 500);
+            if (str.includes('"errno"') && (str.includes('need verify') || str.includes('400310') || str.includes('460020'))) {
+              console.warn(`[Video Proxy] Detected TeraBox error JSON inside ${proxyRes.statusCode} response stream:`, str);
+              if (rawUrl && !isRetry) {
+                triggerFallback(503, "TeraBox verification required JSON error");
+              } else {
+                currentProxyReq.destroy();
+                if (!res.headersSent) {
+                  res.status(503).send("Stream proxy error: TeraBox verification required");
+                }
+              }
+              return;
+            }
+
+            // Normal flow: unshift chunk and pipe
+            proxyRes.unshift(chunk);
+
+            const fileName = req.query.file_name || 'video.mp4';
+            const isDownload = req.query.download === 'true';
+
+            const outgoingHeaders = {
+              'content-type': isDownload ? 'application/octet-stream' : (proxyRes.headers['content-type'] || 'video/mp4'),
+              'content-length': proxyRes.headers['content-length'],
+              'content-range': proxyRes.headers['content-range'],
+              'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
+              'content-disposition': isDownload 
+                ? `attachment; filename="${encodeURIComponent(fileName)}"` 
+                : (proxyRes.headers['content-disposition'] || 'inline'),
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, OPTIONS',
+              'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Terabox-Cookie',
+              'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
+            };
+
+            Object.keys(outgoingHeaders).forEach(key => {
+              if (outgoingHeaders[key] === undefined) {
+                delete outgoingHeaders[key];
+              }
+            });
+
+            res.writeHead(proxyRes.statusCode, outgoingHeaders);
+            proxyRes.pipe(res);
+          };
+
+          const onEnd = () => {
+            if (dataHandled) return;
+            dataHandled = true;
+            proxyRes.off('data', onData);
+
+            const fileName = req.query.file_name || 'video.mp4';
+            const isDownload = req.query.download === 'true';
+
+            const outgoingHeaders = {
+              'content-type': isDownload ? 'application/octet-stream' : (proxyRes.headers['content-type'] || 'video/mp4'),
+              'content-length': proxyRes.headers['content-length'],
+              'content-range': proxyRes.headers['content-range'],
+              'accept-ranges': proxyRes.headers['accept-ranges'] || 'bytes',
+              'content-disposition': isDownload 
+                ? `attachment; filename="${encodeURIComponent(fileName)}"` 
+                : (proxyRes.headers['content-disposition'] || 'inline'),
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, OPTIONS',
+              'Access-Control-Allow-Headers': 'Range, Content-Type, Authorization, X-Terabox-Cookie',
+              'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges'
+            };
+
+            Object.keys(outgoingHeaders).forEach(key => {
+              if (outgoingHeaders[key] === undefined) {
+                delete outgoingHeaders[key];
+              }
+            });
+
+            res.writeHead(proxyRes.statusCode, outgoingHeaders);
+            res.end();
+          };
+
+          proxyRes.once('data', onData);
+          proxyRes.once('end', onEnd);
+          return;
         }
 
         const fileName = req.query.file_name || 'video.mp4';
@@ -1421,7 +1515,7 @@ router.get('/resolve-internal', async (req, res) => {
             ? new Date(videoData.resolvedAt) 
             : null;
         const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-        const isCacheValid = cacheAge !== null && cacheAge < 3.5 * 60 * 60 * 1000;
+        const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
 
         if (isCacheValid && videoData.dlink) {
           console.log(`[Resolve Internal Cache] Hit Firestore cache for video ${videoId}`);
@@ -1519,7 +1613,7 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
         ? new Date(videoData.resolvedAt) 
         : null;
     const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
-    const isCacheValid = cacheAge !== null && cacheAge < 3.5 * 60 * 60 * 1000;
+    const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
 
     if (!isCustomCookie && isCacheValid && videoData.dlink && videoData.activeCookie) {
       console.log(`[HLS Playlist Cache] Hit Firestore cache for video ${id}`);
