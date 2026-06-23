@@ -15,7 +15,7 @@
 
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
-const FIRST_CHUNK_BYTES = 512 * 1024;           // 512 KB — ultra-small first chunk for hyper speed playback start
+const FIRST_CHUNK_BYTES = 3 * 1024 * 1024;      // 3 MB — larger first chunk for faster initial playback start
 const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 10800;                 // 3 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
@@ -208,7 +208,7 @@ async function saveMetadataToCache(dlink, finalUrl, totalSize) {
  * - Bypasses TeraBox concurrency/rate-limiting by keeping at most 2 requests open.
  */
 async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initialResponsePromise = null) {
-  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB sliding chunks
+  const CHUNK_SIZE = 6 * 1024 * 1024; // 6 MB sliding chunks — larger = fewer requests = less buffering
   
   const { readable, writable } = new TransformStream();
 
