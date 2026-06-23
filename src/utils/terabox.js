@@ -455,7 +455,7 @@ async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
  * @param {string} ndus - The user or default ndus session cookie.
  * @returns {Promise<object>} Parsed video information.
  */
-async function parseTeraBoxLink(shareUrl, ndus) {
+async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   if (!shareUrl) {
     throw new Error("Missing TeraBox URL parameter");
   }
@@ -476,10 +476,15 @@ async function parseTeraBoxLink(shareUrl, ndus) {
   let metadata = null;
 
   // Try to retrieve cached metadata first
-  const cachedMeta = metadataCache.get(cacheKey);
-  if (cachedMeta && Date.now() < cachedMeta.expiry) {
-    console.log(`[Parser Cache] Hit metadata cache for shorturl: ${shorturl}`);
-    metadata = cachedMeta.data;
+  if (options.forceRefresh) {
+    console.log(`[Parser Cache] Bypassing and clearing metadata cache for shorturl: ${shorturl} due to forceRefresh`);
+    metadataCache.delete(cacheKey);
+  } else {
+    const cachedMeta = metadataCache.get(cacheKey);
+    if (cachedMeta && Date.now() < cachedMeta.expiry) {
+      console.log(`[Parser Cache] Hit metadata cache for shorturl: ${shorturl}`);
+      metadata = cachedMeta.data;
+    }
   }
 
   // If we have cached metadata, try local resolve (Strategy 1 & 2) first, and fallback to Strategy 3 on error.

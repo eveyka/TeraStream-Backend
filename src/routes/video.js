@@ -66,7 +66,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   // If the request explicitly provides a custom cookie (e.g. user overrides via headers/body)
   if (reqCookie) {
     console.log(`[Cookies] Parsing with request-provided custom cookie`);
-    const parsedData = await parseTeraBoxLink(url, reqCookie);
+    const parsedData = await parseTeraBoxLink(url, reqCookie, options);
     return { parsedData, activeCookie: reqCookie };
   }
 
@@ -82,7 +82,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
 
   if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
-    const parsedData = await parseTeraBoxLink(url, '');
+    const parsedData = await parseTeraBoxLink(url, '', options);
     return { parsedData, activeCookie: '' };
   }
 
@@ -94,7 +94,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     for (const cookieObj of pool) {
       try {
         console.log(`[Cookies] Attempting sequentially with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
-        const parsedData = await parseTeraBoxLink(url, cookieObj.value);
+        const parsedData = await parseTeraBoxLink(url, cookieObj.value, options);
 
         // Increment requestCount and successCount atomically, reset failCount
         const updates = {
@@ -1010,7 +1010,7 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 // 5. GET /api/video/details
 // Fetch video info from the system and generate a streaming URL using the Raw URL directly (bypassing DB cached link)
 router.get('/details', checkAuth(false), async (req, res) => {
-  const { id } = req.query;
+  const { id, forceRefresh } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
@@ -1046,14 +1046,14 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
-    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id}`);
+    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh})`);
     
     let freshDlink = "";
     let resolvedCookie = activeNdus;
     let freshParsed = null;
     
     try {
-      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user);
+      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user, { forceRefresh: forceRefresh === 'true' });
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
       resolvedCookie = resolved.activeCookie || activeNdus;
