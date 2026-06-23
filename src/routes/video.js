@@ -60,6 +60,65 @@ function getProtocol(req) {
 }
 
 /**
+ * Helper to get the correct Referer header based on the target URL domain.
+ */
+function getRefererForUrl(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    const hostname = parsed.hostname;
+    if (hostname.includes('1024tera.com')) {
+      return 'https://www.1024tera.com/';
+    }
+    if (hostname.includes('momotera.com')) {
+      return 'https://www.momotera.com/';
+    }
+    if (hostname.includes('teraboxapp.com')) {
+      return 'https://www.teraboxapp.com/';
+    }
+    if (hostname.includes('terabox.com')) {
+      return 'https://www.terabox.com/';
+    }
+    return 'https://www.terabox.com/';
+  } catch (e) {
+    return 'https://www.terabox.com/';
+  }
+}
+
+/**
+ * Record a stream/cookie failure in Firestore
+ */
+async function recordCookieFailure(ndusValue) {
+  if (!ndusValue) return;
+  try {
+    const querySnapshot = await db.collection('cookies').where('value', '==', ndusValue).get();
+    if (querySnapshot.empty) {
+      console.warn(`[Cookies] No cookie matching value "${ndusValue}" found to record failure.`);
+      return;
+    }
+    for (const doc of querySnapshot.docs) {
+      const cookieObj = doc.data();
+      if (cookieObj.status !== 'active') continue;
+
+      const freshFailCount = cookieObj.failCount || 0;
+      const newFailCount = freshFailCount + 1;
+      const updates = {
+        unsuccessCount: admin.firestore.FieldValue.increment(1),
+        failCount: newFailCount,
+        updatedAt: new Date()
+      };
+      if (newFailCount >= 10) {
+        updates.status = 'expired';
+        console.log(`[Cookies] Cookie "${cookieObj.name || doc.id}" reached 10 continuous failures during stream. Expiring...`);
+      }
+      await doc.ref.update(updates);
+      console.log(`[Cookies] Incremented failure count for cookie "${cookieObj.name || doc.id}" to ${newFailCount}`);
+    }
+  } catch (err) {
+    console.error(`[Cookies] Failed to record failure for cookie value:`, err.message);
+  }
+}
+
+/**
  * Resolves a TeraBox link using a rotation pool of active cookies.
  * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
  */
@@ -359,7 +418,7 @@ router.get('/stream', async (req, res) => {
   const systemNdus = await getSystemNdusCookie();
   let ndus = req.query.ndus || systemNdus || '';
   let rawUrl = null;
-  let videoId = null;
+  let videoId = req.query.videoId || null;
 
   if (req.query.token) {
     try {
@@ -368,7 +427,7 @@ router.get('/stream', async (req, res) => {
       dlink = parsed.dlink;
       ndus = parsed.ndus || ndus;
       rawUrl = parsed.rawUrl;
-      videoId = parsed.videoId;
+      videoId = parsed.videoId || videoId;
 
       // On-the-fly resolution from Raw URL if dlink is not present in token
       if (!dlink && rawUrl) {
@@ -383,14 +442,40 @@ router.get('/stream', async (req, res) => {
     }
   }
 
+  // Retrieve rawUrl from Firestore if missing but videoId is available
+  if (!rawUrl && videoId) {
+    try {
+      const doc = await db.collection('videos').doc(videoId).get();
+      if (doc.exists) {
+        const data = doc.data();
+        rawUrl = data.rawUrl || data.shortUrl || null;
+        console.log(`[Video Proxy] Pre-loaded rawUrl from Firestore videos collection: ${rawUrl}`);
+      }
+    } catch (dbErr) {
+      console.error(`[Video Proxy] Failed to fetch rawUrl from DB for videoId ${videoId}:`, dbErr.message);
+    }
+  }
+
   if (!dlink) {
     return res.status(400).send('Url or token query parameter is required');
   }
 
   const clientRange = req.headers.get ? req.headers.get('Range') : req.headers['range'];
+  
+  // Super advanced proxy: Simulate a real Chrome user browser
+  const refererUrl = getRefererForUrl(dlink);
   const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer': 'https://www.terabox.com/',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Connection': 'keep-alive',
+    'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'video',
+    'Sec-Fetch-Mode': 'no-cors',
+    'Sec-Fetch-Site': 'cross-site',
+    'Referer': refererUrl
   };
 
   if (ndus) {
@@ -403,7 +488,7 @@ router.get('/stream', async (req, res) => {
   try {
     let currentProxyReq = null;
 
-    const startProxy = (targetUrl, redirectCount = 0, isRetry = false) => {
+    const startProxy = (targetUrl, redirectCount = 0, retryCount = 0) => {
       if (redirectCount > 5) {
         console.error('[Video Proxy] Too many redirects');
         if (!res.headersSent) {
@@ -423,34 +508,88 @@ router.get('/stream', async (req, res) => {
         agent: activeAgent,
         timeout: 30000
       }, (proxyRes) => {
+        
         const triggerFallback = (statusCode = 503, reasonMsg = "error") => {
-          console.warn(`[Video Proxy] Intercepted stream failure (Reason: ${reasonMsg}, Status: ${statusCode}). Attempting transparent re-resolution of raw URL...`);
+          console.warn(`[Video Proxy] Intercepted stream failure (Reason: ${reasonMsg}, Status: ${statusCode}). Attempting transparent re-resolution. Retry count: ${retryCount}`);
           currentProxyReq.destroy();
 
-          parseWithCookieRotation(rawUrl, null, req.user, { forceRefresh: true })
-            .then((resolved) => {
-              const freshDlink = resolved.parsedData.dlink;
-              const freshCookie = resolved.activeCookie || ndus;
+          if (retryCount >= 3) {
+            console.error(`[Video Proxy] Max retries (${retryCount}) reached. Aborting stream.`);
+            if (!res.headersSent) {
+              res.status(statusCode).send(`Stream proxy error: Max fallback retries reached.`);
+            }
+            return;
+          }
 
-              console.log(`[Video Proxy] Successfully re-resolved. Retrying proxy stream...`);
-
-              // Update headers with fresh cookie
-              if (freshCookie) {
-                headers['Cookie'] = `ndus=${freshCookie}; lang=en;`;
-              }
-
-              startProxy(freshDlink, 0, true);
-            })
-            .catch((err) => {
-              console.error(`[Video Proxy] Re-resolution fallback failed:`, err.message);
-              if (!res.headersSent) {
-                res.status(statusCode).send(`Stream proxy error: ${statusCode} (fallback failed: ${err.message})`);
-              }
+          // Record failure on current cookie to mark it as dead/unstable in Firestore
+          if (ndus) {
+            recordCookieFailure(ndus).catch(e => {
+              console.error(`[Video Proxy] Error recording cookie failure:`, e.message);
             });
+          }
+
+          const proceedWithFallback = (resolvedRawUrl) => {
+            console.log(`[Video Proxy] Running parseWithCookieRotation on ${resolvedRawUrl} with forceRefresh...`);
+            parseWithCookieRotation(resolvedRawUrl, null, req.user, { forceRefresh: true })
+              .then((resolved) => {
+                const freshDlink = resolved.parsedData.dlink;
+                const freshCookie = resolved.activeCookie || ndus;
+
+                console.log(`[Video Proxy] Successfully re-resolved link. Retrying stream proxy...`);
+
+                // Update current cookie and target link
+                ndus = freshCookie;
+                dlink = freshDlink;
+
+                // Update headers with fresh cookie and computed Referer
+                if (freshCookie) {
+                  headers['Cookie'] = `ndus=${freshCookie}; lang=en;`;
+                } else {
+                  delete headers['Cookie'];
+                }
+                headers['Referer'] = getRefererForUrl(freshDlink);
+
+                startProxy(freshDlink, 0, retryCount + 1);
+              })
+              .catch((err) => {
+                console.error(`[Video Proxy] Re-resolution fallback failed:`, err.message);
+                if (!res.headersSent) {
+                  res.status(statusCode).send(`Stream proxy error: ${statusCode} (fallback failed: ${err.message})`);
+                }
+              });
+          };
+
+          if (!rawUrl && videoId) {
+            console.log(`[Video Proxy] rawUrl missing in fallback. Fetching from Firestore for videoId: ${videoId}`);
+            db.collection('videos').doc(videoId).get()
+              .then(doc => {
+                if (doc.exists) {
+                  rawUrl = doc.data().rawUrl || doc.data().shortUrl || null;
+                  console.log(`[Video Proxy] Found rawUrl in Firestore: ${rawUrl}`);
+                }
+                if (!rawUrl) {
+                  throw new Error(`rawUrl not found in Firestore videos doc for ${videoId}`);
+                }
+                proceedWithFallback(rawUrl);
+              })
+              .catch(dbErr => {
+                console.error(`[Video Proxy] Failed to resolve rawUrl from DB:`, dbErr.message);
+                if (!res.headersSent) {
+                  res.status(statusCode).send(`Stream proxy error: ${statusCode} (failed to resolve rawUrl: ${dbErr.message})`);
+                }
+              });
+          } else if (rawUrl) {
+            proceedWithFallback(rawUrl);
+          } else {
+            console.error(`[Video Proxy] Cannot trigger fallback: rawUrl and videoId are both missing.`);
+            if (!res.headersSent) {
+              res.status(statusCode).send(`Stream proxy error: ${statusCode} (cannot fallback: missing rawUrl/videoId)`);
+            }
+          }
         };
 
-        // Intercept play link expiry/failure (e.g. 403, 410) and fallback dynamically to re-resolving rawUrl
-        if (proxyRes.statusCode >= 400 && rawUrl && !isRetry) {
+        // Intercept play link expiry/failure (e.g. 403, 410) and fallback dynamically
+        if (proxyRes.statusCode >= 400) {
           triggerFallback(proxyRes.statusCode, `Status code ${proxyRes.statusCode}`);
           return;
         }
@@ -463,10 +602,10 @@ router.get('/stream', async (req, res) => {
           }
           console.log(`[Video Proxy] Redirect ${redirectCount + 1} to: ${nextUrl}`);
           currentProxyReq.destroy();
-          return startProxy(nextUrl, redirectCount + 1, isRetry);
+          return startProxy(nextUrl, redirectCount + 1, retryCount);
         }
 
-        // Intercept fake 200 OK responses with JSON error payload
+        // Intercept fake 200/206 OK responses with JSON error payload
         if (proxyRes.statusCode === 200 || proxyRes.statusCode === 206) {
           let dataHandled = false;
 
@@ -478,14 +617,7 @@ router.get('/stream', async (req, res) => {
             const str = chunk.toString('utf8', 0, 500);
             if (str.includes('"errno"') && (str.includes('need verify') || str.includes('400310') || str.includes('460020'))) {
               console.warn(`[Video Proxy] Detected TeraBox error JSON inside ${proxyRes.statusCode} response stream:`, str);
-              if (rawUrl && !isRetry) {
-                triggerFallback(503, "TeraBox verification required JSON error");
-              } else {
-                currentProxyReq.destroy();
-                if (!res.headersSent) {
-                  res.status(503).send("Stream proxy error: TeraBox verification required");
-                }
-              }
+              triggerFallback(503, "TeraBox verification required JSON error");
               return;
             }
 
@@ -587,35 +719,7 @@ router.get('/stream', async (req, res) => {
 
       currentProxyReq.on('error', (error) => {
         console.error('[Video Proxy] Stream connection error:', error.message);
-        
-        // Handle connection error fallback
-        if (rawUrl && !isRetry) {
-          console.log(`[Video Proxy] Stream connection failed. Attempting transparent re-resolution...`);
-          currentProxyReq.destroy();
-
-          parseWithCookieRotation(rawUrl, null, req.user, { forceRefresh: true })
-            .then((resolved) => {
-              const freshDlink = resolved.parsedData.dlink;
-              const freshCookie = resolved.activeCookie || ndus;
-
-              if (freshCookie) {
-                headers['Cookie'] = `ndus=${freshCookie}; lang=en;`;
-              }
-
-              startProxy(freshDlink, 0, true);
-            })
-            .catch((err) => {
-              console.error(`[Video Proxy] Fallback failed on connection error:`, err.message);
-              if (!res.headersSent) {
-                res.status(500).send(`Stream proxy error: ${error.message} (fallback failed: ${err.message})`);
-              }
-            });
-          return;
-        }
-
-        if (!res.headersSent) {
-          res.status(500).send(`Stream proxy error: ${error.message}`);
-        }
+        triggerFallback(500, `Stream connection error: ${error.message}`);
       });
 
       // Setup client abort connection cleanup once
