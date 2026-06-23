@@ -640,13 +640,22 @@ function buildProxyStreamUrl(protocol, host, dlinkOrRawUrl, ndus, title, videoId
   );
 
   const payloadObj = {};
-  if (isRaw) {
-    payloadObj.rawUrl = cleanUrl;
+
+  // Determine the stable rawUrl to embed in the token.
+  // Strategy: ALWAYS use rawUrl-only tokens when a raw share URL is available.
+  // NEVER embed the pre-resolved dlink — it is IP-locked to the Vercel server that resolved it
+  // and TeraBox rejects it when the CF Worker (different IP) tries to stream from it, causing 503.
+  // The CF Worker resolves a fresh dlink from CF edge IPs, which TeraBox does not block.
+  const stableRawUrl = rawUrl
+    ? rawUrl.trim().replace(/[\r\n\t]/g, '')
+    : (isRaw ? cleanUrl : null);
+
+  if (stableRawUrl) {
+    payloadObj.rawUrl = stableRawUrl;
+    // Intentionally NOT including dlink — stale dlinks cause 503 on initial play
   } else {
+    // No rawUrl available — embed dlink as last resort (e.g. premium direct links)
     payloadObj.dlink = cleanUrl;
-    if (rawUrl) {
-      payloadObj.rawUrl = rawUrl.trim().replace(/[\r\n\t]/g, '');
-    }
   }
 
   if (ndus) payloadObj.ndus = ndus;
