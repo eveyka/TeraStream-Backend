@@ -88,9 +88,12 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
 
   const executePool = async (pool, poolName) => {
     if (pool.length === 0) throw new Error(`Empty ${poolName} pool`);
-    const promises = pool.map(async (cookieObj) => {
+    
+    let lastError = null;
+
+    for (const cookieObj of pool) {
       try {
-        console.log(`[Cookies] Attempting with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
+        console.log(`[Cookies] Attempting sequentially with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
         const parsedData = await parseTeraBoxLink(url, cookieObj.value);
 
         // Increment requestCount and successCount atomically, reset failCount
@@ -107,6 +110,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         return { parsedData, activeCookie: cookieObj.value };
       } catch (err) {
         console.error(`[Cookies] ${poolName} cookie "${cookieObj.name}" failed: ${err.message}`);
+        lastError = err;
         
         const errMsg = err.message.toLowerCase();
         const isCookieDead = errMsg.includes('need verify') || 
@@ -143,19 +147,17 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
           console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
         });
-
-        throw err; // Must throw to let Promise.any know this attempt failed
       }
-    });
+    }
 
-    return await Promise.any(promises);
+    throw lastError || new Error(`All active cookies failed to resolve the TeraBox link.`);
   };
 
   try {
     const result = await executePool(activeCookies, 'Active-Cookies');
     return result;
   } catch (error) {
-    throw new Error(`All active cookies failed to resolve the TeraBox link.`);
+    throw error;
   }
 }
 
