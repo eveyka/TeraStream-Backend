@@ -103,6 +103,19 @@ async function isResponseErrorJson(response) {
   return false;
 }
 
+/** Check if a response content-type is video-like (not HTML/JSON error page). */
+function isResponseVideo(response) {
+  if (!response) return false;
+  const ct = response.headers.get("content-type") || "";
+  // Accept video/* or octet-stream. Reject text/html, application/json, etc.
+  return (
+    ct.startsWith("video/") ||
+    ct.includes("octet-stream") ||
+    ct.includes("application/mp4")
+  );
+}
+
+
 /** Follow TeraBox redirects manually so Cookie/Referer headers are preserved. */
 async function resolveUrl(startUrl, headers) {
   let url = startUrl;
@@ -187,7 +200,8 @@ async function getMetadataWithCache(dlink, baseHeaders) {
 
   const result = { finalUrl, totalSize };
 
-  if (finalUrl && totalSize > 0) {
+  // Only cache if the probe response was video-like (not HTML/JSON error)
+  if (finalUrl && totalSize > 0 && response && isResponseVideo(response)) {
     try {
       await cache.put(cacheKey, new Response(JSON.stringify(result), {
         headers: {
@@ -199,6 +213,8 @@ async function getMetadataWithCache(dlink, baseHeaders) {
     } catch (err) {
       console.warn("[Metadata Cache] Put failed:", err.message);
     }
+  } else if (totalSize === 0 || (response && !isResponseVideo(response))) {
+    console.warn("[Metadata Cache] Probe response was not video — skipping cache to prevent caching stale URLs.");
   }
 
   return result;
@@ -900,10 +916,18 @@ export default {
       initH.set("Range", `bytes=0-${FIRST_CHUNK_BYTES - 1}`);
       let { response: initRes, finalUrl } = await resolveUrl(dlink, initH);
 
-      // Check if expired / forbidden / JSON error
-      let initFailed = !initRes || initRes.status >= 400 || await isResponseErrorJson(initRes);
+      // Check if expired / forbidden / JSON error / wrong content-type (HTML error page)
+      const initContentType = initRes?.headers.get("content-type") || "";
+      const initIsHtml = initContentType.includes("text/html") || initContentType.includes("application/json");
+      let initFailed = !initRes || initRes.status >= 400 || initIsHtml || await isResponseErrorJson(initRes);
       if (initFailed && rawUrl) {
-        console.warn(`[Worker] Initial request failed. Retrying with fresh link...`);
+        console.warn(`[Worker] Initial request failed (status=${initRes?.status}, ct=${initContentType}). Retrying with fresh link...`);
+        // Clear stale metadata cache for this dlink
+        try {
+          const cacheKeyStr = `https://resolved-metadata-cache.local/${encodeURIComponent(cleanCacheKey(dlink))}`;
+          await caches.default.delete(new Request(cacheKeyStr));
+          console.log("[Worker] Cleared stale metadata cache for expired dlink.");
+        } catch (_) {}
         try {
           const fresh = await forceResolveRawUrl();
           dlink = fresh.dlink;
@@ -920,9 +944,13 @@ export default {
         }
       }
 
-      let finalInitFailed = !initRes || initRes.status >= 400 || await isResponseErrorJson(initRes);
+      const finalInitCt = initRes?.headers.get("content-type") || "";
+      let finalInitFailed = !initRes || initRes.status >= 400 || 
+        finalInitCt.includes("text/html") || finalInitCt.includes("application/json") ||
+        await isResponseErrorJson(initRes);
       if (finalInitFailed) {
-        return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+        console.error(`[Worker] Stream init definitively failed. Status=${initRes?.status}, ContentType=${finalInitCt}`);
+        return new Response(JSON.stringify({ error: true, errmsg: "Stream unavailable: TeraBox returned non-video response. Link may be expired." }), {
           status: 503,
           headers: corsHeaders({ "Content-Type": "application/json" })
         });
