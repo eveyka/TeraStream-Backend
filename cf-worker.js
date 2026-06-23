@@ -806,6 +806,7 @@ export default {
           Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => rh.set(k, v));
           rh.delete("content-disposition");
           if (!rh.get("content-type")?.startsWith("video/")) rh.set("content-type", "video/mp4");
+          rh.set("Cache-Control", "no-store, no-cache, must-revalidate");
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
@@ -842,6 +843,7 @@ export default {
           sh.set("accept-ranges",  "bytes");
           sh.set("content-range",  `bytes ${seekStart}-${seekEnd}/${totalSize}`);
           sh.set("content-length", String(seekSize));
+          sh.set("Cache-Control", "no-store, no-cache, must-revalidate");
           return new Response(stream, { status: 206, headers: sh });
         }
 
@@ -877,6 +879,7 @@ export default {
         Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
         srh.delete("content-disposition");
         if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
+        srh.set("Cache-Control", "no-store, no-cache, must-revalidate");
         return new Response(sr.body, { status: sr.status, headers: srh });
       }
 
@@ -931,6 +934,7 @@ export default {
       rh.set("content-type",  "video/mp4");
       rh.set("accept-ranges", "bytes");
       rh.delete("content-disposition");
+      rh.set("Cache-Control", "no-store, no-cache, must-revalidate");
 
       if (totalSize >= MIN_TURBO_BYTES) {
         // Start streaming initRes (chunk 0) now, kick off pre-fetching for subsequent chunks progressively
@@ -941,6 +945,7 @@ export default {
       } else {
         // Small file: direct stream from initRes (no turbo needed)
         if (totalSize) rh.set("content-length", String(totalSize));
+        rh.set("Cache-Control", "no-store, no-cache, must-revalidate");
         return new Response(initRes.body, { status: initRes.status, headers: rh });
       }
 
