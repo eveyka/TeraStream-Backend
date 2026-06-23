@@ -638,6 +638,43 @@ export default {
       const videoId = decrypted.videoId;
       const backendUrl = decrypted.backendUrl; // Dynamic backend url passed by the API
 
+      // Cache ID to map this video stream to cache
+      const cacheId = videoId || (rawUrl ? extractShortUrl(rawUrl) : null);
+      const dlinkCacheKeyStr = cacheId ? `https://resolved-dlink-rotation.local/${encodeURIComponent(cacheId)}` : null;
+
+      // Save fresh dlink/ndus helper
+      const saveDlinkToCache = async (freshDlink, freshNdus) => {
+        if (!dlinkCacheKeyStr || !freshDlink) return;
+        try {
+          await caches.default.put(new Request(dlinkCacheKeyStr), new Response(JSON.stringify({ dlink: freshDlink, ndus: freshNdus }), {
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "public, max-age=7200" // Cache for 2 hours
+            }
+          }));
+          console.log("[Worker Cache] Saved fresh dlink/ndus to cache for:", cacheId);
+        } catch (err) {
+          console.warn("[Worker Cache] Save failed:", err.message);
+        }
+      };
+
+      // Check cache for fresh resolved dlink/ndus
+      if (cacheId) {
+        try {
+          const cachedRes = await caches.default.match(new Request(dlinkCacheKeyStr));
+          if (cachedRes) {
+            const cachedData = await cachedRes.json();
+            if (cachedData && cachedData.dlink) {
+              console.log("[Worker Cache] Reusing cached fresh dlink/ndus for:", cacheId);
+              dlink = cachedData.dlink;
+              ndus = cachedData.ndus || ndus;
+            }
+          }
+        } catch (err) {
+          console.warn("[Worker Cache] Read failed:", err.message);
+        }
+      }
+
       // Helper function to force re-resolve the raw URL on the Vercel backend
       const forceResolveRawUrl = async () => {
         if (!rawUrl) throw new Error("No rawUrl available to re-resolve");
@@ -652,7 +689,13 @@ export default {
         const resolveData = await resolveRes.json();
         if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
           const cleanDlink = resolveData.dlink.trim().replace(/^http:\/\//i, 'https://');
-          return { dlink: cleanDlink, ndus: resolveData.activeCookie || ndus };
+          const resolvedCookie = resolveData.activeCookie || ndus;
+          
+          if (dlinkCacheKeyStr) {
+            ctx.waitUntil(saveDlinkToCache(cleanDlink, resolvedCookie));
+          }
+          
+          return { dlink: cleanDlink, ndus: resolvedCookie };
         } else {
           throw new Error(resolveData.message || "Failed to force resolve raw URL via backend");
         }
