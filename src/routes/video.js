@@ -1215,9 +1215,24 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
-    // Generate the stream proxy URL directly from the Raw URL
+    // Generate the stream proxy URL. Check if cached dlink is valid first for instant start
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, rawUrl, activeNdus, videoData.title, id);
+    const resolvedAt = videoData.resolvedAt?._seconds 
+      ? new Date(videoData.resolvedAt._seconds * 1000) 
+      : videoData.resolvedAt 
+        ? new Date(videoData.resolvedAt) 
+        : null;
+    const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
+    const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
+
+    let proxyStreamUrl;
+    if (isCacheValid && videoData.dlink) {
+      console.log(`[Details API] Database cache is valid. Using cached dlink for instant play.`);
+      proxyStreamUrl = buildProxyStreamUrl(protocol, host, videoData.dlink, videoData.activeCookie || activeNdus, videoData.title, id, rawUrl);
+    } else {
+      console.log(`[Details API] Database cache is expired or missing. Using rawUrl fallback.`);
+      proxyStreamUrl = buildProxyStreamUrl(protocol, host, rawUrl, activeNdus, videoData.title, id);
+    }
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
     // Return the dynamically generated video details immediately
@@ -1472,11 +1487,28 @@ router.get('/search', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
-    list = list.map(v => ({
-      ...v,
-      thumbnail: v.thumbnail || buildThumbnailUrl(protocol, host, v.id),
-      streamUrl: v.dlink ? buildProxyStreamUrl(protocol, host, v.dlink, activeNdus, v.title) : ""
-    }));
+    list = list.map(v => {
+      const resolvedAt = v.resolvedAt?._seconds 
+        ? new Date(v.resolvedAt._seconds * 1000) 
+        : v.resolvedAt 
+          ? new Date(v.resolvedAt) 
+          : null;
+      const cacheAge = resolvedAt ? (Date.now() - resolvedAt.getTime()) : null;
+      const isCacheValid = cacheAge !== null && cacheAge < 3 * 60 * 60 * 1000;
+      
+      let streamUrl = "";
+      if (isCacheValid && v.dlink) {
+        streamUrl = buildProxyStreamUrl(protocol, host, v.dlink, v.activeCookie || activeNdus, v.title, v.id, v.rawUrl || v.shortUrl);
+      } else {
+        streamUrl = buildProxyStreamUrl(protocol, host, v.rawUrl || v.shortUrl, activeNdus, v.title, v.id);
+      }
+
+      return {
+        ...v,
+        thumbnail: v.thumbnail || buildThumbnailUrl(protocol, host, v.id),
+        streamUrl
+      };
+    });
 
     res.json({
       status: 'success',
