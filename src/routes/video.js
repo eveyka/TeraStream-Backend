@@ -1042,9 +1042,24 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
 
-    // Generate the stream proxy URL directly from the Raw URL
+    // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
-    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, rawUrl, activeNdus, videoData.title, id);
+    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id}`);
+    
+    let freshDlink = "";
+    let resolvedCookie = activeNdus;
+    let freshParsed = null;
+    
+    try {
+      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user);
+      freshParsed = resolved.parsedData;
+      freshDlink = freshParsed.dlink || "";
+      resolvedCookie = resolved.activeCookie || activeNdus;
+    } catch (parseErr) {
+      console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);
+    }
+
+    const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
     // Return the dynamically generated video details immediately
@@ -1053,12 +1068,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
-      dlink: "", // no database cached direct link returned
-      activeCookie: activeNdus,
-      uk: "",
-      shareid: "",
-      sign: "",
-      timestamp: ""
+      dlink: freshDlink, // return resolved direct link for downloader or native players
+      activeCookie: resolvedCookie,
+      uk: freshParsed ? (freshParsed.uk || "") : "",
+      shareid: freshParsed ? (freshParsed.shareid || "") : "",
+      sign: freshParsed ? (freshParsed.sign || "") : "",
+      timestamp: freshParsed ? (freshParsed.timestamp || "") : ""
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
