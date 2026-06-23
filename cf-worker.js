@@ -22,6 +22,28 @@ const MAX_REDIRECTS     = 5;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+function getRefererForUrl(targetUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    const hostname = parsed.hostname;
+    if (hostname.includes('1024tera.com')) {
+      return 'https://www.1024tera.com/';
+    }
+    if (hostname.includes('momotera.com')) {
+      return 'https://www.momotera.com/';
+    }
+    if (hostname.includes('teraboxapp.com')) {
+      return 'https://www.teraboxapp.com/';
+    }
+    if (hostname.includes('terabox.com')) {
+      return 'https://www.terabox.com/';
+    }
+    return 'https://www.terabox.com/';
+  } catch (e) {
+    return 'https://www.terabox.com/';
+  }
+}
+
 function corsHeaders(extra = {}) {
   return {
     "Access-Control-Allow-Origin": "*",
@@ -719,10 +741,19 @@ export default {
 
       if (!dlink) return new Response("Missing dlink in token", { status: 400, headers: corsHeaders() });
 
-      // 2. Build TeraBox headers
+      // 2. Build TeraBox headers (Simulate Chrome browser)
       const teraH = new Headers();
       teraH.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-      teraH.set("Referer",    "https://www.terabox.com/");
+      teraH.set("Accept", "*/*");
+      teraH.set("Accept-Language", "en-US,en;q=0.9");
+      teraH.set("Connection", "keep-alive");
+      teraH.set("Sec-Ch-Ua", '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"');
+      teraH.set("Sec-Ch-Ua-Mobile", "?0");
+      teraH.set("Sec-Ch-Ua-Platform", '"Windows"');
+      teraH.set("Sec-Fetch-Dest", "video");
+      teraH.set("Sec-Fetch-Mode", "no-cors");
+      teraH.set("Sec-Fetch-Site", "cross-site");
+      teraH.set("Referer", getRefererForUrl(dlink));
       if (ndus) teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
 
       const clientRange = request.headers.get("Range");
@@ -762,6 +793,7 @@ export default {
               dlink = fresh.dlink;
               ndus = fresh.ndus;
               teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+              teraH.set("Referer", getRefererForUrl(dlink));
               const retryRes = await resolveUrl(dlink, teraH);
               response = retryRes.response;
               finalUrl = retryRes.finalUrl;
@@ -801,6 +833,7 @@ export default {
               dlink = fresh.dlink;
               ndus = fresh.ndus;
               teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+              teraH.set("Referer", getRefererForUrl(dlink));
               metadata = await getMetadataWithCache(dlink, teraH);
             } catch (retryErr) {
               throw metaErr;
@@ -837,6 +870,7 @@ export default {
             dlink = fresh.dlink;
             ndus = fresh.ndus;
             teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+            teraH.set("Referer", getRefererForUrl(dlink));
             const retryMeta = await getMetadataWithCache(dlink, teraH);
             finalUrl = retryMeta.finalUrl;
             sr = await fetch(finalUrl, { headers: teraH });
@@ -876,6 +910,8 @@ export default {
           ndus = fresh.ndus;
           teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
           initH.set("Cookie", `ndus=${ndus}; lang=en;`);
+          teraH.set("Referer", getRefererForUrl(dlink));
+          initH.set("Referer", getRefererForUrl(dlink));
           const retryRes = await resolveUrl(dlink, initH);
           initRes = retryRes.response;
           finalUrl = retryRes.finalUrl;

@@ -1149,7 +1149,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const host = req.get('host');
     const protocol = getProtocol(req);
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
+    const customCookie = req.headers['x-terabox-cookie'] || null;
+    const activeNdus = customCookie || systemNdus || '';
 
     // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
@@ -1160,7 +1161,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     let freshParsed = null;
     const workerUrl = selectWorkerUrl();
     try {
-      const resolved = await parseWithCookieRotation(rawUrl, activeNdus, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
+      const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
       resolvedCookie = resolved.activeCookie || activeNdus;
