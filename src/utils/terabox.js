@@ -649,66 +649,17 @@ function buildThumbnailUrl(protocol, host, videoId) {
 }
 
 /**
- * Strictly verifies if a TeraBox cookie is valid by checking the user profile.
- * This directly validates the ndus cookie without relying on file shares.
+ * Strictly verifies if a TeraBox cookie is valid by attempting to parse a test share link.
+ * Uses the production-tested parseTeraBoxLink path for 100% accuracy.
  */
-async function verifyTeraBoxCookie(ndus, testUrls = []) {
+async function verifyTeraBoxCookie(ndus) {
   try {
     const testShortUrl = "9qoxWdM4yNhAt8qdVMdSVA";
-    const cookieStr = `ndus=${ndus}; lang=en;`;
-    const UA = "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36";
-    const headers = {
-      "User-Agent": UA,
-      "Cookie": cookieStr,
-      "X-Requested-With": "com.dubox.drive",
-      "Accept": "application/json",
-      "Referer": "https://www.1024tera.com/"
-    };
-
-    // 1. Fetch list directly
-    const listUrl = `https://www.1024tera.com/share/list?app_id=250528&shorturl=${testShortUrl}&root=1&page=1&num=20`;
-    const listRes = await axios.get(listUrl, {
-      timeout: 10000,
-      headers
-    });
-    
-    const listData = listRes.data;
-    if (listData.errno !== 0) {
-      throw new Error(`Share list fetch failed (code ${listData.errno})`);
+    const res = await parseTeraBoxLink(testShortUrl, ndus);
+    if (res && res.dlink) {
+      return true;
     }
-
-    const file = listData.list && listData.list[0];
-    if (!file) throw new Error("No files in test share link");
-    const fid = file.fs_id || file.fid;
-    const shareid = listData.shareid || listData.share_id;
-    const uk = listData.uk;
-
-    // 2. Request streaming link via /play/stream
-    const dlUrl = `https://www.1024tera.com/play/stream?app_id=250528&uk=${uk}&shareid=${shareid}&fid=${fid}`;
-    const dlRes = await axios.get(dlUrl, {
-      timeout: 10000,
-      maxRedirects: 0,
-      validateStatus: () => true,
-      headers: {
-        ...headers,
-        "Accept-Encoding": "identity",
-        "Accept": "*/*"
-      }
-    });
-
-    if (dlRes.status >= 300 && dlRes.status < 400 && dlRes.headers.location) {
-      return true; // Success!
-    }
-
-    const dlData = dlRes.data || {};
-    if (dlData.errno === 0 && dlData.dlink) {
-      return true; // Success!
-    }
-
-    const errNo = dlData.errno ?? dlRes.status;
-    const errMsg = dlData.errmsg || "failed to obtain dlink via play/stream";
-    throw new Error(`Verification failed on download step (code ${errNo}: ${errMsg})`);
-
+    throw new Error("Failed to obtain direct link via parser");
   } catch (err) {
     throw new Error(`Cookie verification failed: ${err.message}`);
   }
