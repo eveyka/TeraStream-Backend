@@ -159,94 +159,80 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   const primaryPool  = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
   const fallbackPool = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
 
-  // If no tiered cookies exist yet (all untouched), run the full pool (backward compatible)
-  const orderedPools = primaryPool.length > 0 || fallbackPool.length > 0
-    ? [
-        { pool: primaryPool,  label: `${primaryTier} (primary)` },
-        { pool: fallbackPool, label: `${fallbackTier} (fallback)` }
-      ]
-    : [{ pool: activeCookies, label: 'all (no-tier)' }];
+  // Pick exactly one cookie using rotation logic (least recently used in its tier):
+  // 1. First choice: primary pool
+  // 2. Second choice: fallback pool
+  // 3. Fallback: first active cookie
+  let selectedCookie = null;
+  let selectedPoolLabel = "";
 
-  // ── Sequential execution: try each pool in order ───────────────────────────
-  const executePool = async (pool, poolName) => {
-    if (pool.length === 0) throw new Error(`Empty ${poolName} pool`);
-    
-    let lastError = null;
-
-    for (const cookieObj of pool) {
-      try {
-        console.log(`[Cookies] Trying ${poolName} cookie: "${cookieObj.name}" (fails: ${cookieObj.failCount || 0})`);
-        const parsedData = await parseTeraBoxLink(url, cookieObj.value, options);
-
-        // Success — reset failCount, increment counters
-        const updates = {
-          requestCount: admin.firestore.FieldValue.increment(1),
-          successCount: admin.firestore.FieldValue.increment(1),
-          failCount: 0,
-          updatedAt: new Date()
-        };
-        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
-          console.error(`[Cookies] Failed to update success stats for ${cookieObj.name}:`, e.message);
-        });
-
-        return { parsedData, activeCookie: cookieObj.value };
-      } catch (err) {
-        console.error(`[Cookies] ${poolName} cookie "${cookieObj.name}" failed: ${err.message}`);
-        lastError = err;
-        
-        const errMsg = err.message.toLowerCase();
-        const isCookieDead = errMsg.includes('need verify') || 
-                             errMsg.includes('session expired') || 
-                             errMsg.includes('400310') || 
-                             errMsg.includes('4000020') || 
-                             errMsg.includes('460020') || 
-                             errMsg.includes('-6') || 
-                             errMsg.includes('-9');
-
-        // Fetch fresh failCount from db to prevent race conditions with reset stats
-        let freshFailCount = 0;
-        try {
-          const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
-          if (freshDoc.exists) {
-            freshFailCount = freshDoc.data().failCount || 0;
-          }
-        } catch (readErr) {
-          console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
-          freshFailCount = cookieObj.failCount || 0;
-        }
-
-        const newFailCount = freshFailCount + 1;
-        const updates = {
-          requestCount: admin.firestore.FieldValue.increment(1),
-          unsuccessCount: admin.firestore.FieldValue.increment(1),
-          failCount: newFailCount,
-          updatedAt: new Date()
-        };
-        if (newFailCount >= 10) {
-          updates.status = 'expired';
-          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
-        }
-        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
-          console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
-        });
-      }
-    }
-
-    throw lastError || new Error(`All cookies in ${poolName} pool failed.`);
-  };
-
-  // Try primary tier → then fallback tier
-  for (const { pool, label } of orderedPools) {
-    if (pool.length === 0) continue;
-    try {
-      const result = await executePool(pool, label);
-      return result;
-    } catch (err) {
-      console.warn(`[Cookies] Pool "${label}" exhausted. Trying next pool...`);
-    }
+  if (primaryPool.length > 0) {
+    selectedCookie = primaryPool[0];
+    selectedPoolLabel = `${primaryTier} (primary)`;
+  } else if (fallbackPool.length > 0) {
+    selectedCookie = fallbackPool[0];
+    selectedPoolLabel = `${fallbackTier} (fallback)`;
+  } else {
+    selectedCookie = activeCookies[0];
+    selectedPoolLabel = "all (no-tier)";
   }
 
-  throw new Error('All cookie pools exhausted. Could not resolve TeraBox link.');
+  console.log(`[Cookies] Selected ${selectedPoolLabel} cookie: "${selectedCookie.name}" (fails: ${selectedCookie.failCount || 0})`);
+
+  try {
+    const parsedData = await parseTeraBoxLink(url, selectedCookie.value, options);
+
+    // Success — reset failCount, increment counters
+    const updates = {
+      requestCount: admin.firestore.FieldValue.increment(1),
+      successCount: admin.firestore.FieldValue.increment(1),
+      failCount: 0,
+      updatedAt: new Date()
+    };
+    
+    db.collection('cookies').doc(selectedCookie.id).update(updates).then(() => {
+      clearCookieCache();
+    }).catch(e => {
+      console.error(`[Cookies] Failed to update success stats for ${selectedCookie.name}:`, e.message);
+    });
+
+    return { parsedData, activeCookie: selectedCookie.value };
+  } catch (err) {
+    console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
+
+    // Update failure stats on Firestore
+    let freshFailCount = 0;
+    try {
+      const freshDoc = await db.collection('cookies').doc(selectedCookie.id).get();
+      if (freshDoc.exists) {
+        freshFailCount = freshDoc.data().failCount || 0;
+      }
+    } catch (readErr) {
+      console.error(`[Cookies] Failed to read fresh failCount for ${selectedCookie.name}:`, readErr.message);
+      freshFailCount = selectedCookie.failCount || 0;
+    }
+
+    const newFailCount = freshFailCount + 1;
+    const updates = {
+      requestCount: admin.firestore.FieldValue.increment(1),
+      unsuccessCount: admin.firestore.FieldValue.increment(1),
+      failCount: newFailCount,
+      updatedAt: new Date()
+    };
+    
+    if (newFailCount >= 10) {
+      updates.status = 'expired';
+      console.log(`[Cookies] Cookie "${selectedCookie.name}" reached 10 continuous failures. Moving to expired.`);
+    }
+    
+    db.collection('cookies').doc(selectedCookie.id).update(updates).then(() => {
+      clearCookieCache();
+    }).catch(e => {
+      console.error(`[Cookies] Failed to update fail stats for ${selectedCookie.name}:`, e.message);
+    });
+
+    throw err; // Fail immediately to prevent cascading other cookies in the pool
+  }
 }
 
 // 1. POST /api/video/parse
