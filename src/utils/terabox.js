@@ -259,10 +259,13 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
   if (customProxy) {
     console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
     try {
-      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}&secret=${encodeURIComponent(SECRET)}`;
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
       const resolverResponse = await axios.get(resolverUrl, {
         timeout: 8000,
-        headers: { "User-Agent": UA }
+        headers: { 
+          "User-Agent": UA,
+          "X-Signature": SECRET  // Use header instead of query param (more secure, avoids URL logging)
+        }
       });
 
       const result = resolverResponse.data;
@@ -399,11 +402,12 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
  */
 async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
   try {
-    const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}&secret=${encodeURIComponent(SECRET)}`;
+    const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
     const proxyResponse = await axios.get(proxyUrl, {
       timeout: 8000,
       headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "X-Signature": SECRET  // Use header instead of query param (more secure)
       }
     });
 

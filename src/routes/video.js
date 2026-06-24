@@ -1502,7 +1502,9 @@ router.get('/resolve-internal', async (req, res) => {
   const forceRefresh = req.query.forceRefresh === 'true';
   const secretKey = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
   
-  if (secret !== secretKey) {
+  // Accept secret either as query param OR as X-Signature header (header is preferred for security)
+  const incomingSecret = req.headers['x-signature'] || secret;
+  if (incomingSecret !== secretKey) {
     return res.status(401).json({ status: 'error', message: 'Unauthorized' });
   }
   if (!url) {

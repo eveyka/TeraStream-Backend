@@ -797,12 +797,19 @@ export default {
         if (!rawUrl) throw new Error("No rawUrl available to re-resolve");
         console.log("[Worker] Force re-resolving raw URL:", rawUrl);
         const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
-        let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}&forceRefresh=true`;
+        let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&forceRefresh=true`;
         if (videoId) {
           resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
         }
         
-        const resolveRes = await fetch(resolveApiUrl);
+        // Send secret as header (more secure, avoids URL logging leakage)
+        const resolveRes = await fetch(resolveApiUrl, {
+          headers: {
+            "X-Signature": secretKey,
+            "User-Agent": "TeraStream-Worker/1.0"
+          },
+          signal: AbortSignal.timeout(25000)
+        });
         const resolveData = await resolveRes.json();
         if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
           const cleanDlink = resolveData.dlink.trim().replace(/^http:\/\//i, 'https://');
@@ -843,7 +850,7 @@ export default {
           // ── STEP 2: If CF-edge failed, fall back to Vercel resolve-internal (full cookie rotation pool) ──
           if (!edgeResolved) {
             const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
-            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
+            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}`;
             if (videoId) {
               resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
             }
@@ -852,7 +859,13 @@ export default {
             let resolveOk = false;
             try {
               console.log("[Worker] Calling Vercel resolve-internal as fallback...");
-              const resolveRes = await fetch(resolveApiUrl, { signal: AbortSignal.timeout(25000) });
+              const resolveRes = await fetch(resolveApiUrl, {
+                headers: {
+                  "X-Signature": secretKey,   // Send secret as header (more secure)
+                  "User-Agent": "TeraStream-Worker/1.0"
+                },
+                signal: AbortSignal.timeout(25000)
+              });
               resolveData = await resolveRes.json().catch(() => ({}));
               resolveOk = resolveRes.ok;
             } catch (fetchErr) {
