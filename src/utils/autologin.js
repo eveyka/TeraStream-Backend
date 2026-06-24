@@ -1,5 +1,3 @@
-const puppeteer = require('puppeteer');
-
 /**
  * Automates login to TeraBox and retrieves the fresh 'ndus' cookie.
  * 
@@ -8,6 +6,7 @@ const puppeteer = require('puppeteer');
  * @returns {Promise<string|null>} The new ndus cookie value
  */
 async function autoLoginTeraBox(email, password) {
+  const puppeteer = require('puppeteer');
   console.log(`[AutoLogin] Initializing browser for: ${email}`);
   
   const browser = await puppeteer.launch({
