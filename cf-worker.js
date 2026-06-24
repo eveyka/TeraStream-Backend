@@ -533,8 +533,8 @@ export default {
     const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
-    // Enforce signature verification on all metadata/resolver mode requests
-    if (mode) {
+    // Enforce signature verification on all metadata/resolver mode requests (excluding geturl which is token-authorized)
+    if (mode && mode !== "geturl") {
       const incomingSecret = request.headers.get("X-Signature") || reqUrl.searchParams.get("secret");
       if (!incomingSecret || incomingSecret !== secretKey) {
         return new Response(JSON.stringify({ error: true, errmsg: "Unauthorized: Invalid or missing secret signature." }), {
