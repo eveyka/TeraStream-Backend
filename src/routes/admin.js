@@ -7,6 +7,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 *
 const { uploadToR2, getR2PublicUrl } = require('../utils/r2');
 const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
+const { autoLoginTeraBox } = require('../utils/autologin');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
 // ─── Runtime NDUS Cookie Store with 60s Cache ───────────────────────────────
@@ -574,7 +575,7 @@ router.get('/cookies', async (req, res) => {
 // 10. POST /api/admin/cookies
 // Add a new cookie
 router.post('/cookies', async (req, res) => {
-  const { name, value, tier } = req.body;
+  const { name, value, tier, email, password } = req.body;
   if (!name || !name.trim() || !value || !value.trim()) {
     return res.status(400).json({ status: 'error', message: 'Name and Cookie Value are required.' });
   }
@@ -589,6 +590,8 @@ router.post('/cookies', async (req, res) => {
       name: name.trim(),
       value: value.trim(),
       tier: cookieTier,            // ⭐ Store tier in Firestore
+      email: email ? email.trim() : '',
+      password: password ? password.trim() : '',
       status: 'active',
       failCount: 0,
       requestCount: 0,
@@ -609,7 +612,7 @@ router.post('/cookies', async (req, res) => {
 // Update a cookie's details (or reactivate/fix it)
 router.put('/cookies/:id', async (req, res) => {
   const { id } = req.params;
-  const { name, value, status, tier } = req.body;
+  const { name, value, status, tier, email, password } = req.body;
 
   try {
     const docRef = db.collection('cookies').doc(id);
@@ -620,6 +623,8 @@ router.put('/cookies/:id', async (req, res) => {
 
     const updates = { updatedAt: new Date() };
     if (name !== undefined) updates.name = name.trim();
+    if (email !== undefined) updates.email = email.trim();
+    if (password !== undefined) updates.password = password.trim();
     if (value !== undefined) {
       updates.value = value.trim();
       updates.failCount = 0;
@@ -647,6 +652,64 @@ router.put('/cookies/:id', async (req, res) => {
     clearCookieCache();
     res.json({ status: 'success', message: 'Cookie updated successfully.' });
   } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// 11.5. POST /api/admin/cookies/:id/renew
+// Automate cookie renewal using Puppeteer login
+router.post('/cookies/:id/renew', async (req, res) => {
+  const { id } = req.params;
+
+  // Serverless Environment Check
+  if (process.env.VERCEL) {
+    return res.status(400).json({ 
+      status: 'error', 
+      message: 'Automatic login is not supported on Serverless Vercel due to runtime size & execution limits. Please run the script locally or on a VPS: "node scratch/auto_login_helper.js"' 
+    });
+  }
+
+  try {
+    const docRef = db.collection('cookies').doc(id);
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Cookie profile not found.' });
+    }
+
+    const { email, password } = doc.data();
+    if (!email || !password) {
+      return res.status(400).json({ 
+        status: 'error', 
+        message: 'Username/Email and Password are not configured for this cookie in database. Please configure them first.' 
+      });
+    }
+
+    // Call the Puppeteer script function to perform auto-login
+    const freshNdus = await autoLoginTeraBox(email, password);
+
+    if (freshNdus) {
+      const updates = {
+        value: freshNdus,
+        status: 'active',
+        failCount: 0,
+        unsuccessCount: 0,
+        updatedAt: new Date()
+      };
+      await docRef.update(updates);
+      clearCookieCache();
+      return res.json({ 
+        status: 'success', 
+        message: `Successfully renewed cookie and marked active for: ${email}`,
+        data: { value: freshNdus } 
+      });
+    } else {
+      return res.status(500).json({ 
+        status: 'error', 
+        message: `Failed to automate login for ${email}. Check server console for browser execution logs.` 
+      });
+    }
+  } catch (error) {
+    console.error('[Admin Cookie Renew]', error);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
