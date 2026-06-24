@@ -9,7 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, getCachedActiveCookies, invalidateCookieCache } = require('./admin');
+const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
 
@@ -111,7 +111,6 @@ async function recordCookieFailure(ndusValue) {
         console.log(`[Cookies] Cookie "${cookieObj.name || doc.id}" reached 10 continuous failures during stream. Expiring...`);
       }
       await doc.ref.update(updates);
-      invalidateCookieCache();
       console.log(`[Cookies] Incremented failure count for cookie "${cookieObj.name || doc.id}" to ${newFailCount}`);
     }
   } catch (err) {
@@ -136,41 +135,36 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return { parsedData, activeCookie: reqCookie };
   }
 
-  const activeCookies = await getCachedActiveCookies();
-  const sortedCookies = [...activeCookies].sort((a, b) => {
-    const timeA = a.updatedAt?._seconds ? a.updatedAt._seconds * 1000 : new Date(a.updatedAt || 0).getTime();
-    const timeB = b.updatedAt?._seconds ? b.updatedAt._seconds * 1000 : new Date(b.updatedAt || 0).getTime();
-    return timeA - timeB;
-  });
+  const allCookies = await getActiveCookies();
+  const activeCookies = allCookies
+    .filter(c => c.status === 'active')
+    .sort((a, b) => {
+      const timeA = a.updatedAt?._seconds ? a.updatedAt._seconds * 1000 : new Date(a.updatedAt || 0).getTime();
+      const timeB = b.updatedAt?._seconds ? b.updatedAt._seconds * 1000 : new Date(b.updatedAt || 0).getTime();
+      return timeA - timeB;
+    });
 
-  if (sortedCookies.length === 0) {
+  if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
     const parsedData = await parseTeraBoxLink(url, '', options);
     return { parsedData, activeCookie: '' };
   }
 
-  // ── Determine tiered pools based on user type (Max 5 cookies limit check) ──
+  // ── Determine tiered pools based on user type ──────────────────────────────
   const isPremium = user?.plan === 'premium' || user?.role === 'premium' || user?.role === 'admin';
   const primaryTier  = isPremium ? 'premium' : 'normal';
   const fallbackTier = isPremium ? 'normal'  : 'premium';
 
-  // Slice pools to user-defined limits (4 primary, 1 fallback)
-  const primaryLimit = 4;
-  const fallbackLimit = 1;
+  const primaryPool  = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
+  const fallbackPool = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
 
-  const rawPrimaryPool = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
-  const rawFallbackPool = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
-
-  const primaryPool = rawPrimaryPool.slice(0, primaryLimit);
-  const fallbackPool = rawFallbackPool.slice(0, fallbackLimit);
-
-  // If no tiered cookies exist yet (all untouched), run the full pool capped at 5
+  // If no tiered cookies exist yet (all untouched), run the full pool (backward compatible)
   const orderedPools = primaryPool.length > 0 || fallbackPool.length > 0
     ? [
-        { pool: primaryPool,  label: `${primaryTier} (primary, max ${primaryLimit})` },
-        { pool: fallbackPool, label: `${fallbackTier} (fallback, max ${fallbackLimit})` }
+        { pool: primaryPool,  label: `${primaryTier} (primary)` },
+        { pool: fallbackPool, label: `${fallbackTier} (fallback)` }
       ]
-    : [{ pool: sortedCookies.slice(0, 5), label: 'all (no-tier, max 5)' }];
+    : [{ pool: activeCookies, label: 'all (no-tier)' }];
 
   // ── Sequential execution: try each pool in order ───────────────────────────
   const executePool = async (pool, poolName) => {
@@ -190,9 +184,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
           failCount: 0,
           updatedAt: new Date()
         };
-        db.collection('cookies').doc(cookieObj.id).update(updates).then(() => {
-          invalidateCookieCache();
-        }).catch(e => {
+        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
           console.error(`[Cookies] Failed to update success stats for ${cookieObj.name}:`, e.message);
         });
 
@@ -210,46 +202,32 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
                              errMsg.includes('-6') || 
                              errMsg.includes('-9');
 
-        if (isCookieDead) {
-          // Fetch fresh failCount from db to prevent race conditions with reset stats
-          let freshFailCount = 0;
-          try {
-            const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
-            if (freshDoc.exists) {
-              freshFailCount = freshDoc.data().failCount || 0;
-            }
-          } catch (readErr) {
-            console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
-            freshFailCount = cookieObj.failCount || 0;
+        // Fetch fresh failCount from db to prevent race conditions with reset stats
+        let freshFailCount = 0;
+        try {
+          const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
+          if (freshDoc.exists) {
+            freshFailCount = freshDoc.data().failCount || 0;
           }
-
-          const newFailCount = freshFailCount + 1;
-          const updates = {
-            requestCount: admin.firestore.FieldValue.increment(1),
-            unsuccessCount: admin.firestore.FieldValue.increment(1),
-            failCount: newFailCount,
-            updatedAt: new Date()
-          };
-          if (newFailCount >= 10) {
-            updates.status = 'expired';
-            console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
-          }
-          db.collection('cookies').doc(cookieObj.id).update(updates).then(() => {
-            invalidateCookieCache();
-          }).catch(e => {
-            console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
-          });
-        } else {
-          // For general errors (like link deleted 404, or network timeout), only increment request count stats, don't increment cookie failCount.
-          const updates = {
-            requestCount: admin.firestore.FieldValue.increment(1),
-            unsuccessCount: admin.firestore.FieldValue.increment(1),
-            updatedAt: new Date()
-          };
-          db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
-            console.error(`[Cookies] Failed to update request stats for ${cookieObj.name}:`, e.message);
-          });
+        } catch (readErr) {
+          console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
+          freshFailCount = cookieObj.failCount || 0;
         }
+
+        const newFailCount = freshFailCount + 1;
+        const updates = {
+          requestCount: admin.firestore.FieldValue.increment(1),
+          unsuccessCount: admin.firestore.FieldValue.increment(1),
+          failCount: newFailCount,
+          updatedAt: new Date()
+        };
+        if (newFailCount >= 10) {
+          updates.status = 'expired';
+          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
+        }
+        db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
+          console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
+        });
       }
     }
 
@@ -287,7 +265,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
-    const limitCheck = await checkLimit(req.user, videoId, req.ip || req.headers['x-forwarded-for']);
+    const limitCheck = await checkLimit(req.user, videoId);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
@@ -907,7 +885,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
     }
 
     // Increment limit usage on successful stream track
-    await incrementLimit(req.user, videoId, req.ip || req.headers['x-forwarded-for']);
+    await incrementLimit(req.user, videoId);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -937,7 +915,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
   try {
     // Limit check
-    const limitCheck = await checkLimit(req.user, videoId, req.ip || req.headers['x-forwarded-for']);
+    const limitCheck = await checkLimit(req.user, videoId);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
@@ -1042,7 +1020,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
     }
 
     // Increment limit usage on successful download request
-    await incrementLimit(req.user, videoId, req.ip || req.headers['x-forwarded-for']);
+    await incrementLimit(req.user, videoId);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -1171,7 +1149,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
   try {
     // Limit check
-    const limitCheck = await checkLimit(req.user, id, req.ip || req.headers['x-forwarded-for']);
+    const limitCheck = await checkLimit(req.user, id);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
@@ -1234,11 +1212,6 @@ router.get('/details', checkAuth(false), async (req, res) => {
       sign: freshParsed ? (freshParsed.sign || "") : "",
       timestamp: freshParsed ? (freshParsed.timestamp || "") : ""
     };
-
-    // Increment limit usage on successful dynamic parse/resolve
-    if (freshDlink) {
-      await incrementLimit(req.user, id, req.ip || req.headers['x-forwarded-for']);
-    }
 
     res.json({ status: 'success', data: runtimeVideoData });
   } catch (error) {
@@ -1502,9 +1475,7 @@ router.get('/resolve-internal', async (req, res) => {
   const forceRefresh = req.query.forceRefresh === 'true';
   const secretKey = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
   
-  // Accept secret either as query param OR as X-Signature header (header is preferred for security)
-  const incomingSecret = req.headers['x-signature'] || secret;
-  if (incomingSecret !== secretKey) {
+  if (secret !== secretKey) {
     return res.status(401).json({ status: 'error', message: 'Unauthorized' });
   }
   if (!url) {

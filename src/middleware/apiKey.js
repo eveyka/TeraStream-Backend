@@ -60,7 +60,7 @@ async function checkApiKey(req, res, next) {
 
     // Atomically increment request counter
     const newUsed = used + 1;
-    await db.collection('users').doc(userDoc.id).update({
+    await db.collection('users').doc(userData.uid).update({
       'developerPlan.requestUsed': newUsed
     });
 

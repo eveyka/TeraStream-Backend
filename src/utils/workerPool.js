@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker Pool — Round-Robin Load Balancer with Failover Support
+ * Cloudflare Worker Pool — Round-Robin Load Balancer
  *
  * Reads worker URLs from environment variables:
  *   STREAM_PROXY_URL    → Worker 1 (primary, existing)
@@ -11,10 +11,6 @@
 
 let workers = [];
 let currentIndex = 0;
-
-// Temporary blacklist Map to track failing/unhealthy workers
-// Keys are normalized worker URLs, values are expiry timestamps (ms)
-const blacklistedWorkers = new Map();
 
 function initPool() {
   const pool = [];
@@ -41,39 +37,8 @@ function initPool() {
 }
 
 /**
- * Places a worker on the blacklist for a 5-minute cooldown period.
- * @param {string} url - The worker URL to blacklist.
- */
-function blacklistWorker(url) {
-  if (!url) return;
-  const normalizedUrl = url.trim().replace(/\/$/, '');
-  const expiry = Date.now() + 5 * 60 * 1000; // 5 minutes in milliseconds
-  blacklistedWorkers.set(normalizedUrl, expiry);
-  console.warn(`[WorkerPool] Worker added to blacklist (5 min TTL): ${normalizedUrl}`);
-}
-
-/**
- * Checks if a worker URL is currently blacklisted.
- * @param {string} url - The worker URL to check.
- * @returns {boolean}
- */
-function isWorkerBlacklisted(url) {
-  if (!url) return true;
-  const normalizedUrl = url.trim().replace(/\/$/, '');
-  if (blacklistedWorkers.has(normalizedUrl)) {
-    const expiry = blacklistedWorkers.get(normalizedUrl);
-    if (Date.now() < expiry) {
-      return true;
-    }
-    // Cooldown elapsed, clean up the Map entry
-    blacklistedWorkers.delete(normalizedUrl);
-  }
-  return false;
-}
-
-/**
- * Selects the next healthy worker URL using round-robin.
- * If all workers are blacklisted, falls back to the first available worker.
+ * Selects the next worker URL using round-robin.
+ * If no worker is configured, falls back to process.env.STREAM_PROXY_URL.
  */
 function selectWorkerUrl() {
   if (workers.length === 0) {
@@ -83,22 +48,11 @@ function selectWorkerUrl() {
   if (workers.length === 0) {
     return process.env.STREAM_PROXY_URL || '';
   }
-
-  // Try to find a non-blacklisted worker in the pool
-  for (let i = 0; i < workers.length; i++) {
-    const candidate = workers[currentIndex];
-    currentIndex = (currentIndex + 1) % workers.length;
-
-    if (!isWorkerBlacklisted(candidate)) {
-      console.log(`[WorkerPool] Selected healthy worker [Index: ${currentIndex === 0 ? workers.length - 1 : currentIndex - 1}]: ${candidate}`);
-      return candidate;
-    }
-  }
-
-  // Fallback if all workers are blacklisted
-  const fallback = workers[0];
-  console.warn(`[WorkerPool] WARNING: All workers in pool are blacklisted. Falling back to: ${fallback}`);
-  return fallback;
+  
+  const selected = workers[currentIndex];
+  currentIndex = (currentIndex + 1) % workers.length;
+  console.log(`[WorkerPool] Selected worker [Index: ${currentIndex}]: ${selected}`);
+  return selected;
 }
 
 /**
@@ -114,7 +68,5 @@ function getWorkerPool() {
 module.exports = {
   selectWorkerUrl,
   getWorkerPool,
-  initPool,
-  blacklistWorker,
-  isWorkerBlacklisted
+  initPool
 };

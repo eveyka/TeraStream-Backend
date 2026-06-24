@@ -533,17 +533,6 @@ export default {
     const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
-    // Enforce signature verification on all metadata/resolver mode requests (excluding geturl which is token-authorized)
-    if (mode && mode !== "geturl") {
-      const incomingSecret = request.headers.get("X-Signature") || reqUrl.searchParams.get("secret");
-      if (!incomingSecret || incomingSecret !== secretKey) {
-        return new Response(JSON.stringify({ error: true, errmsg: "Unauthorized: Invalid or missing secret signature." }), {
-          status: 401,
-          headers: corsHeaders({ "Content-Type": "application/json" })
-        });
-      }
-    }
-
     // ── MODE: test_html — debug endpoint to see HTML fetched by Worker ────────
     if (mode === "test_html") {
       const surl = reqUrl.searchParams.get("surl");
@@ -797,19 +786,12 @@ export default {
         if (!rawUrl) throw new Error("No rawUrl available to re-resolve");
         console.log("[Worker] Force re-resolving raw URL:", rawUrl);
         const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
-        let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&forceRefresh=true`;
+        let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}&forceRefresh=true`;
         if (videoId) {
           resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
         }
         
-        // Send secret as header (more secure, avoids URL logging leakage)
-        const resolveRes = await fetch(resolveApiUrl, {
-          headers: {
-            "X-Signature": secretKey,
-            "User-Agent": "TeraStream-Worker/1.0"
-          },
-          signal: AbortSignal.timeout(25000)
-        });
+        const resolveRes = await fetch(resolveApiUrl);
         const resolveData = await resolveRes.json();
         if (resolveRes.ok && resolveData.status === 'success' && resolveData.dlink) {
           const cleanDlink = resolveData.dlink.trim().replace(/^http:\/\//i, 'https://');
@@ -850,7 +832,7 @@ export default {
           // ── STEP 2: If CF-edge failed, fall back to Vercel resolve-internal (full cookie rotation pool) ──
           if (!edgeResolved) {
             const backendHost = backendUrl || "https://tera-stream-backend.vercel.app";
-            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}`;
+            let resolveApiUrl = `${backendHost}/api/video/resolve-internal?url=${encodeURIComponent(rawUrl)}&secret=${encodeURIComponent(secretKey)}`;
             if (videoId) {
               resolveApiUrl += `&videoId=${encodeURIComponent(videoId)}`;
             }
@@ -859,13 +841,7 @@ export default {
             let resolveOk = false;
             try {
               console.log("[Worker] Calling Vercel resolve-internal as fallback...");
-              const resolveRes = await fetch(resolveApiUrl, {
-                headers: {
-                  "X-Signature": secretKey,   // Send secret as header (more secure)
-                  "User-Agent": "TeraStream-Worker/1.0"
-                },
-                signal: AbortSignal.timeout(25000)
-              });
+              const resolveRes = await fetch(resolveApiUrl, { signal: AbortSignal.timeout(25000) });
               resolveData = await resolveRes.json().catch(() => ({}));
               resolveOk = resolveRes.ok;
             } catch (fetchErr) {
