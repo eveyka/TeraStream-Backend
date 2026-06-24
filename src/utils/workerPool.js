@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker Pool — Round-Robin Load Balancer
+ * Cloudflare Worker Pool — Round-Robin Load Balancer with Failover Health Checks
  *
  * Reads worker URLs from environment variables:
  *   STREAM_PROXY_URL    → Worker 1 (primary, existing)
@@ -28,17 +28,25 @@ function initPool() {
     }
   }
 
-  // Clean and filter
-  workers = pool.filter(url => url && url.startsWith('http'));
+  // Clean and map to worker state objects
+  const uniqueUrls = [...new Set(pool.filter(url => url && url.startsWith('http')))];
+  
+  workers = uniqueUrls.map(url => ({
+    url,
+    status: 'healthy',
+    failCount: 0,
+    disableUntil: 0
+  }));
+
   console.log(`[WorkerPool] Initialized pool with ${workers.length} workers.`);
   workers.forEach((w, index) => {
-    console.log(`  Worker ${index + 1}: ${w}`);
+    console.log(`  Worker ${index + 1}: ${w.url} (${w.status})`);
   });
 }
 
 /**
- * Selects the next worker URL using round-robin.
- * If no worker is configured, falls back to process.env.STREAM_PROXY_URL.
+ * Selects the next worker URL using round-robin, filtering out unhealthy workers.
+ * Fallback to any worker if all are marked unhealthy.
  */
 function selectWorkerUrl() {
   if (workers.length === 0) {
@@ -48,11 +56,64 @@ function selectWorkerUrl() {
   if (workers.length === 0) {
     return process.env.STREAM_PROXY_URL || '';
   }
+
+  const now = Date.now();
   
-  const selected = workers[currentIndex];
-  currentIndex = (currentIndex + 1) % workers.length;
-  console.log(`[WorkerPool] Selected worker [Index: ${currentIndex}]: ${selected}`);
-  return selected;
+  // Clean expired cooldowns
+  workers.forEach(w => {
+    if (w.status === 'unhealthy' && now >= w.disableUntil) {
+      w.status = 'healthy';
+      w.failCount = 0;
+      console.log(`[WorkerPool] Worker ${w.url} cooldown expired. Resetting status to healthy.`);
+    }
+  });
+
+  // Filter healthy/active workers
+  const healthyPool = workers.filter(w => w.status === 'healthy');
+  const poolToUse = healthyPool.length > 0 ? healthyPool : workers;
+
+  const selectedObj = poolToUse[currentIndex % poolToUse.length];
+  currentIndex = (currentIndex + 1) % poolToUse.length;
+  
+  console.log(`[WorkerPool] Selected worker [Index: ${currentIndex}]: ${selectedObj.url} (${selectedObj.status})`);
+  return selectedObj.url;
+}
+
+/**
+ * Records a failure for a specific worker URL.
+ * Disables the worker for 10 minutes if 3 consecutive failures occur.
+ */
+function recordWorkerFailure(url) {
+  if (workers.length === 0) initPool();
+  const cleanUrl = (url || '').trim();
+  const worker = workers.find(w => w.url === cleanUrl);
+  if (!worker) return;
+
+  worker.failCount += 1;
+  console.log(`[WorkerPool] Logged failure for ${cleanUrl}. Fail count: ${worker.failCount}/3`);
+  
+  if (worker.failCount >= 3) {
+    worker.status = 'unhealthy';
+    worker.disableUntil = Date.now() + 10 * 60 * 1000; // 10 minutes cooldown
+    console.warn(`[WorkerPool] Worker ${cleanUrl} disabled for 10 minutes due to consecutive failures.`);
+  }
+}
+
+/**
+ * Records a successful request for a worker URL, resetting its failCount.
+ */
+function recordWorkerSuccess(url) {
+  if (workers.length === 0) initPool();
+  const cleanUrl = (url || '').trim();
+  const worker = workers.find(w => w.url === cleanUrl);
+  if (!worker) return;
+
+  if (worker.failCount > 0 || worker.status !== 'healthy') {
+    console.log(`[WorkerPool] Worker ${cleanUrl} succeeded. Resetting statistics.`);
+    worker.failCount = 0;
+    worker.status = 'healthy';
+    worker.disableUntil = 0;
+  }
 }
 
 /**
@@ -68,5 +129,7 @@ function getWorkerPool() {
 module.exports = {
   selectWorkerUrl,
   getWorkerPool,
+  recordWorkerFailure,
+  recordWorkerSuccess,
   initPool
 };

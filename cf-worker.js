@@ -533,10 +533,21 @@ export default {
     const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
+    // Verify signature for un-tokenized admin/backend endpoints
+    if (mode === "test_html" || mode === "resolve_download" || mode === "resolve") {
+      const signature = request.headers.get("X-Signature") || reqUrl.searchParams.get("secret");
+      if (signature !== secretKey) {
+        return new Response(
+          JSON.stringify({ error: true, errmsg: "Unauthorized: Invalid or missing stream signature" }),
+          { status: 401, headers: corsHeaders({ "Content-Type": "application/json" }) }
+        );
+      }
+    }
+
     // ── MODE: test_html — debug endpoint to see HTML fetched by Worker ────────
     if (mode === "test_html") {
       const surl = reqUrl.searchParams.get("surl");
-      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+      const ndus = request.headers.get("X-Terabox-Cookie") || reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
       if (!surl) return new Response("Missing surl", { status: 400 });
       const cookieStr = ndus ? `ndus=${ndus}; lang=en;` : `lang=en;`;
       const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -567,7 +578,7 @@ export default {
       const sign = reqUrl.searchParams.get("sign");
       const timestamp = reqUrl.searchParams.get("timestamp");
       const fid = reqUrl.searchParams.get("fid");
-      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+      const ndus = request.headers.get("X-Terabox-Cookie") || reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
 
       if (!uk || !shareid || !sign || !timestamp || !fid) {
         return new Response(JSON.stringify({ error: true, errmsg: "Missing parameters: uk/shareid/sign/timestamp/fid are required" }), {
@@ -624,7 +635,7 @@ export default {
     // ── MODE: resolve — resolve a share shorturl to dlink + metadata ──────────
     if (mode === "resolve") {
       const surl = reqUrl.searchParams.get("surl");
-      const ndus = reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
+      const ndus = request.headers.get("X-Terabox-Cookie") || reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
 
       if (!surl) {
         return new Response(JSON.stringify({ error: true, errmsg: "Missing surl parameter" }), {

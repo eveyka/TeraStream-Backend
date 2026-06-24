@@ -9,18 +9,34 @@ const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
-// Fetch all cookies from Firestore (all statuses)
+// ─── Runtime NDUS Cookie Store with 60s Cache ───────────────────────────────
+let cachedActiveCookies = null;
+let cacheExpiry = 0;
+
+function clearCookieCache() {
+  cachedActiveCookies = null;
+  cacheExpiry = 0;
+  console.log('[Cookies] Local memory active cookies cache cleared.');
+}
+
+// Fetch active cookies from Firestore with caching
 async function getActiveCookies() {
+  const now = Date.now();
+  if (cachedActiveCookies && now < cacheExpiry) {
+    return cachedActiveCookies;
+  }
   try {
-    const snapshot = await db.collection('cookies').get();
+    const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
     const list = [];
     snapshot.forEach(doc => {
       list.push({ id: doc.id, ...doc.data() });
     });
+    cachedActiveCookies = list;
+    cacheExpiry = now + 60 * 1000; // Cache for 60 seconds
     return list;
   } catch (err) {
     console.error('[Admin] Error fetching cookies from Firestore:', err.message);
-    return [];
+    return cachedActiveCookies || []; // Fallback to cache on error
   }
 }
 
@@ -582,6 +598,7 @@ router.post('/cookies', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('cookies').doc(cookieId).set(newCookie);
+    clearCookieCache();
     res.status(201).json({ status: 'success', message: `Cookie added as ${cookieTier}.`, data: newCookie });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -627,6 +644,7 @@ router.put('/cookies/:id', async (req, res) => {
     }
 
     await docRef.update(updates);
+    clearCookieCache();
     res.json({ status: 'success', message: 'Cookie updated successfully.' });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -639,6 +657,7 @@ router.delete('/cookies/:id', async (req, res) => {
   const { id } = req.params;
   try {
     await db.collection('cookies').doc(id).delete();
+    clearCookieCache();
     res.json({ status: 'success', message: 'Cookie deleted successfully.' });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -677,6 +696,7 @@ router.post('/cookies/reset-stats', async (req, res) => {
       await Promise.all(promises);
     }
 
+    clearCookieCache();
     res.json({ status: 'success', message: 'All cookie request statistics have been reset to 0.' });
   } catch (error) {
     console.error('[Admin API] Reset stats error:', error.message);
@@ -719,6 +739,7 @@ router.post('/cookies/:id/verify', async (req, res) => {
       updatedAt: new Date()
     });
 
+    clearCookieCache();
     res.json({
       status: 'success',
       message: 'Cookie verified successfully! Account is active and working.',
@@ -1079,3 +1100,4 @@ module.exports.getActiveCookies = getActiveCookies;
 module.exports.getCookiesByTier = getCookiesByTier;
 module.exports.selectActiveCookie = selectActiveCookie;
 module.exports.selectCookieForUser = selectCookieForUser;
+module.exports.clearCookieCache = clearCookieCache;

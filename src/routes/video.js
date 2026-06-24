@@ -9,7 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier } = require('./admin');
+const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
 
@@ -111,6 +111,7 @@ async function recordCookieFailure(ndusValue) {
         console.log(`[Cookies] Cookie "${cookieObj.name || doc.id}" reached 10 continuous failures during stream. Expiring...`);
       }
       await doc.ref.update(updates);
+      clearCookieCache();
       console.log(`[Cookies] Incremented failure count for cookie "${cookieObj.name || doc.id}" to ${newFailCount}`);
     }
   } catch (err) {
@@ -265,7 +266,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
-    const limitCheck = await checkLimit(req.user, videoId);
+    const limitCheck = await checkLimit(req.user, videoId, req.ip);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
@@ -885,7 +886,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
     }
 
     // Increment limit usage on successful stream track
-    await incrementLimit(req.user, videoId);
+    await incrementLimit(req.user, videoId, req.ip);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -915,7 +916,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
   try {
     // Limit check
-    const limitCheck = await checkLimit(req.user, videoId);
+    const limitCheck = await checkLimit(req.user, videoId, req.ip);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
@@ -1020,7 +1021,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
     }
 
     // Increment limit usage on successful download request
-    await incrementLimit(req.user, videoId);
+    await incrementLimit(req.user, videoId, req.ip);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -1149,7 +1150,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
   try {
     // Limit check
-    const limitCheck = await checkLimit(req.user, id);
+    const limitCheck = await checkLimit(req.user, id, req.ip);
     if (!limitCheck.allowed) {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }

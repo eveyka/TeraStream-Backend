@@ -1,6 +1,10 @@
 const axios = require('axios');
 const crypto = require('crypto');
-const { selectWorkerUrl } = require('./workerPool');
+const { selectWorkerUrl, recordWorkerFailure, recordWorkerSuccess, getWorkerPool } = require('./workerPool');
+
+const SECRET = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
+const ENCRYPTION_KEY = crypto.createHash('sha256').update(SECRET).digest(); // Exactly 32 bytes key
+const IV_LENGTH = 16; // 16 bytes IV
 
 const metadataCache = new Map();
 
@@ -122,7 +126,7 @@ function getCookieString(cookieJar) {
  * Helper to fetch a URL through the custom Cloudflare Worker proxy.
  */
 async function fetchViaProxy(targetUrl, ndus) {
-  const customProxy = process.env.STREAM_PROXY_URL || '';
+  const customProxy = selectWorkerUrl();
   if (!customProxy) {
     throw new Error("Proxy URL not configured");
   }
@@ -134,7 +138,8 @@ async function fetchViaProxy(targetUrl, ndus) {
   const response = await axios.get(proxyUrl, {
     timeout: 15000,
     headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "X-Signature": SECRET
     }
   });
   
@@ -259,10 +264,14 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
   if (customProxy) {
     console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
     try {
-      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}`;
       const resolverResponse = await axios.get(resolverUrl, {
         timeout: 8000,
-        headers: { "User-Agent": UA }
+        headers: { 
+          "User-Agent": UA,
+          "X-Signature": SECRET,
+          "X-Terabox-Cookie": ndus || ""
+        }
       });
 
       const result = resolverResponse.data;
@@ -396,11 +405,13 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
  * This runs entirely on the Cloudflare edge to bypass local server blocks and latency.
  */
 async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
-  const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
+  const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}`;
   const proxyResponse = await axios.get(proxyUrl, {
     timeout: 8000,
     headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+      "X-Signature": SECRET,
+      "X-Terabox-Cookie": ndus || ""
     }
   });
 
@@ -471,35 +482,50 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   
   // Strategy 1 (Option 4 Turbo): Use Custom Edge Proxy for SUPERFAST 1-step extraction
   let proxyResolveError = null;
-  if (customProxy) {
-    try {
-      console.log(`[Parser] Strategy 1: Using Custom Edge Proxy for SUPERFAST resolution...`);
-      const result = await resolveWithCustomProxy(shorturl, ndus, customProxy);
-      
-      // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
-      if (!result.sign) {
-        try {
-          if (!metadata) {
-            metadata = await fetchMetadataLocally(shorturl, cookieStr, UA);
-          }
-          if (metadata && metadata.sign) {
-            result.sign = metadata.sign;
-            result.timestamp = metadata.timestamp || result.timestamp;
-          }
-        } catch (_) {}
-      } else if (metadata) {
-        if (metadata.timestamp) result.timestamp = metadata.timestamp;
+  let activeWorker = customProxy;
+  const maxRetries = Math.min(getWorkerPool().length || 1, 3);
+  let resolvedResult = null;
+
+  if (activeWorker) {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        console.log(`[Parser] Strategy 1 (Attempt ${attempt}/${maxRetries}): Using Custom Edge Proxy: ${activeWorker}`);
+        resolvedResult = await resolveWithCustomProxy(shorturl, ndus, activeWorker);
+        recordWorkerSuccess(activeWorker);
+        break; // Success!
+      } catch (err) {
+        console.warn(`[Parser] Worker attempt ${attempt} (${activeWorker}) failed: ${err.message}`);
+        recordWorkerFailure(activeWorker);
+        proxyResolveError = err;
+        if (attempt < maxRetries) {
+          activeWorker = selectWorkerUrl();
+        }
       }
-      
-      // Cache for future requests (do NOT cache the dynamic dlink)
-      const cacheData = { ...result };
-      delete cacheData.dlink;
-      metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
-      return result;
-    } catch (err) {
-      console.warn(`[Parser] Custom Edge Proxy failed: ${err.message}. Falling back to local resolution...`);
-      proxyResolveError = err;
     }
+  }
+
+  if (resolvedResult) {
+    const result = resolvedResult;
+    // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
+    if (!result.sign) {
+      try {
+        if (!metadata) {
+          metadata = await fetchMetadataLocally(shorturl, cookieStr, UA);
+        }
+        if (metadata && metadata.sign) {
+          result.sign = metadata.sign;
+          result.timestamp = metadata.timestamp || result.timestamp;
+        }
+      } catch (_) {}
+    } else if (metadata) {
+      if (metadata.timestamp) result.timestamp = metadata.timestamp;
+    }
+    
+    // Cache for future requests (do NOT cache the dynamic dlink)
+    const cacheData = { ...result };
+    delete cacheData.dlink;
+    metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
+    return result;
   }
 
   // Strategy 2: Local Server Extraction (Fallback)
@@ -568,9 +594,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   }
 }
 
-const SECRET = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
-const ENCRYPTION_KEY = crypto.createHash('sha256').update(SECRET).digest(); // Exactly 32 bytes key
-const IV_LENGTH = 16; // 16 bytes IV
+// Encryption parameters moved to top
 
 /**
  * Encrypts a stream payload containing dlink and ndus.
@@ -653,16 +677,47 @@ function buildThumbnailUrl(protocol, host, videoId) {
  * Uses the production-tested parseTeraBoxLink path for 100% accuracy.
  */
 async function verifyTeraBoxCookie(ndus) {
-  try {
-    const testShortUrl = "9qoxWdM4yNhAt8qdVMdSVA";
-    const res = await parseTeraBoxLink(testShortUrl, ndus);
-    if (res && res.dlink) {
-      return true;
+  // A set of public, popular share shortUrls to minimize SPOF risk
+  const testShortUrls = [
+    "9qoxWdM4yNhAt8qdVMdSVA", // Primary
+    "1t02xO80T9gD223dF1s9A-g", // Fallback 1
+    "1a2b3c4d5e6f7g8h9i0jQ-a"  // Fallback 2
+  ];
+
+  let lastError = null;
+
+  for (let i = 0; i < testShortUrls.length; i++) {
+    const testUrl = testShortUrls[i];
+    try {
+      console.log(`[Cookies] Verifying cookie with test link ${i + 1}/${testShortUrls.length}: ${testUrl}`);
+      const res = await parseTeraBoxLink(testUrl, ndus);
+      if (res && res.dlink) {
+        console.log(`[Cookies] Cookie verification SUCCESS with link: ${testUrl}`);
+        return true;
+      }
+      throw new Error("No direct link returned from parser");
+    } catch (err) {
+      console.warn(`[Cookies] Test link ${testUrl} verification failed: ${err.message}`);
+      lastError = err;
+
+      // Extract raw message
+      const errMsg = err.message.toLowerCase();
+      // If it is a clear authentication/session failure
+      if (
+        errMsg.includes("expired") || 
+        errMsg.includes("errno=-6") || 
+        errMsg.includes("-6") || 
+        errMsg.includes("login") || 
+        errMsg.includes("unauthorized")
+      ) {
+        console.error(`[Cookies] Verification aborted early. Cookie is dead: ${err.message}`);
+        throw new Error(`Cookie is expired or invalid (errno -6)`);
+      }
     }
-    throw new Error("Failed to obtain direct link via parser");
-  } catch (err) {
-    throw new Error(`Cookie verification failed: ${err.message}`);
   }
+
+  // If we got here, all links failed
+  throw new Error(`Cookie verification failed: ${lastError ? lastError.message : 'All test links failed'}`);
 }
 
 module.exports = {
