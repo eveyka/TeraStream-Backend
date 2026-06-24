@@ -665,7 +665,7 @@ function buildThumbnailUrl(protocol, host, videoId) {
 async function verifyTeraBoxCookie(ndus) {
   try {
     if (!ndus) throw new Error("Cookie value is empty");
-    const response = await axios.get("https://www.1024tera.com/api/user/info", {
+    const response = await axios.get("https://www.1024tera.com/api/user/getinfo", {
       timeout: 8000,
       headers: {
         "Cookie": `ndus=${ndus}`,
