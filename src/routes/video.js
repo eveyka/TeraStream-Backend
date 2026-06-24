@@ -149,21 +149,28 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return { parsedData, activeCookie: '' };
   }
 
-  // ── Determine tiered pools based on user type ──────────────────────────────
+  // ── Determine tiered pools based on user type (Max 5 cookies limit check) ──
   const isPremium = user?.plan === 'premium' || user?.role === 'premium' || user?.role === 'admin';
   const primaryTier  = isPremium ? 'premium' : 'normal';
   const fallbackTier = isPremium ? 'normal'  : 'premium';
 
-  const primaryPool  = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
-  const fallbackPool = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
+  // Slice pools to user-defined limits (4 primary, 1 fallback)
+  const primaryLimit = 4;
+  const fallbackLimit = 1;
 
-  // If no tiered cookies exist yet (all untouched), run the full pool (backward compatible)
+  const rawPrimaryPool = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
+  const rawFallbackPool = sortedCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
+
+  const primaryPool = rawPrimaryPool.slice(0, primaryLimit);
+  const fallbackPool = rawFallbackPool.slice(0, fallbackLimit);
+
+  // If no tiered cookies exist yet (all untouched), run the full pool capped at 5
   const orderedPools = primaryPool.length > 0 || fallbackPool.length > 0
     ? [
-        { pool: primaryPool,  label: `${primaryTier} (primary)` },
-        { pool: fallbackPool, label: `${fallbackTier} (fallback)` }
+        { pool: primaryPool,  label: `${primaryTier} (primary, max ${primaryLimit})` },
+        { pool: fallbackPool, label: `${fallbackTier} (fallback, max ${fallbackLimit})` }
       ]
-    : [{ pool: sortedCookies, label: 'all (no-tier)' }];
+    : [{ pool: sortedCookies.slice(0, 5), label: 'all (no-tier, max 5)' }];
 
   // ── Sequential execution: try each pool in order ───────────────────────────
   const executePool = async (pool, poolName) => {
