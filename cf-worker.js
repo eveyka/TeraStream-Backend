@@ -533,6 +533,17 @@ export default {
     const mode      = reqUrl.searchParams.get("mode");
     const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
+    // Enforce signature verification on all metadata/resolver mode requests
+    if (mode) {
+      const incomingSecret = request.headers.get("X-Signature") || reqUrl.searchParams.get("secret");
+      if (!incomingSecret || incomingSecret !== secretKey) {
+        return new Response(JSON.stringify({ error: true, errmsg: "Unauthorized: Invalid or missing secret signature." }), {
+          status: 401,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+    }
+
     // ── MODE: test_html — debug endpoint to see HTML fetched by Worker ────────
     if (mode === "test_html") {
       const surl = reqUrl.searchParams.get("surl");

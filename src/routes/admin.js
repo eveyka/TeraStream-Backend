@@ -9,6 +9,36 @@ const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
+let activeCookiesCache = null;
+let activeCookiesCacheTime = 0;
+
+function invalidateCookieCache() {
+  console.log('[Cookies Cache] Cache invalidated');
+  activeCookiesCache = null;
+  activeCookiesCacheTime = 0;
+}
+
+async function getCachedActiveCookies() {
+  const now = Date.now();
+  if (activeCookiesCache && (now - activeCookiesCacheTime < 5 * 60 * 1000)) {
+    return activeCookiesCache;
+  }
+  try {
+    console.log('[Cookies Cache] Cache miss. Fetching active cookies from Firestore...');
+    const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
+    const list = [];
+    snapshot.forEach(doc => {
+      list.push({ id: doc.id, ...doc.data() });
+    });
+    activeCookiesCache = list;
+    activeCookiesCacheTime = now;
+    return list;
+  } catch (err) {
+    console.error('[Cookies Cache] Error fetching active cookies:', err.message);
+    return activeCookiesCache || [];
+  }
+}
+
 // Fetch all cookies from Firestore (all statuses)
 async function getActiveCookies() {
   try {
@@ -30,8 +60,8 @@ async function getActiveCookies() {
  * @param {'premium'|'normal'} tier
  */
 async function getCookiesByTier(tier) {
-  const all = await getActiveCookies();
-  return all.filter(c => c.status === 'active' && (c.tier || c.cookieType || 'normal') === tier);
+  const all = await getCachedActiveCookies();
+  return all.filter(c => (c.tier || c.cookieType || 'normal') === tier);
 }
 
 /**
@@ -72,8 +102,7 @@ async function selectCookieForUser(user) {
   }
 
   // Last resort: any active cookie regardless of tier
-  const all = await getActiveCookies();
-  const anyActive = all.filter(c => c.status === 'active');
+  const anyActive = await getCachedActiveCookies();
   const anyPick = pickFromPool(anyActive);
   if (anyPick) {
     console.log(`[Cookies] All tiers empty. Using any active cookie "${anyPick.name || anyPick.id}"`);
@@ -85,8 +114,7 @@ async function selectCookieForUser(user) {
 }
 
 async function getSystemNdusCookie() {
-  const cookies = await getActiveCookies();
-  const active = cookies.filter(c => c.status === 'active');
+  const active = await getCachedActiveCookies();
   if (active.length > 0) {
     const idx = Math.floor(Math.random() * active.length);
     return active[idx].value;
@@ -582,6 +610,7 @@ router.post('/cookies', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('cookies').doc(cookieId).set(newCookie);
+    invalidateCookieCache();
     res.status(201).json({ status: 'success', message: `Cookie added as ${cookieTier}.`, data: newCookie });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -627,6 +656,7 @@ router.put('/cookies/:id', async (req, res) => {
     }
 
     await docRef.update(updates);
+    invalidateCookieCache();
     res.json({ status: 'success', message: 'Cookie updated successfully.' });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -639,6 +669,7 @@ router.delete('/cookies/:id', async (req, res) => {
   const { id } = req.params;
   try {
     await db.collection('cookies').doc(id).delete();
+    invalidateCookieCache();
     res.json({ status: 'success', message: 'Cookie deleted successfully.' });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
@@ -677,6 +708,7 @@ router.post('/cookies/reset-stats', async (req, res) => {
       await Promise.all(promises);
     }
 
+    invalidateCookieCache();
     res.json({ status: 'success', message: 'All cookie request statistics have been reset to 0.' });
   } catch (error) {
     console.error('[Admin API] Reset stats error:', error.message);
@@ -719,6 +751,7 @@ router.post('/cookies/:id/verify', async (req, res) => {
       updatedAt: new Date()
     });
 
+    invalidateCookieCache();
     res.json({
       status: 'success',
       message: 'Cookie verified successfully! Account is active and working.',
@@ -1072,6 +1105,49 @@ router.put('/settings', async (req, res) => {
   }
 });
 
+// ─── Background Cookie Health Verification ──────────────────────────────────
+async function runPeriodicCookieVerification() {
+  try {
+    console.log('[Cookies Background Checker] Starting periodic verification of active cookies...');
+    const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
+    if (snapshot.empty) {
+      console.log('[Cookies Background Checker] No active cookies to verify.');
+      return;
+    }
+    
+    // Import dynamically to avoid circular dependencies at startup
+    const { verifyTeraBoxCookie } = require('../utils/terabox');
+    
+    for (const doc of snapshot.docs) {
+      const cookie = doc.data();
+      const id = doc.id;
+      try {
+        await verifyTeraBoxCookie(cookie.value);
+        console.log(`[Cookies Background Checker] Cookie "${cookie.name || id}" is healthy.`);
+      } catch (err) {
+        console.warn(`[Cookies Background Checker] Cookie "${cookie.name || id}" is DEAD: ${err.message}. Expiring...`);
+        
+        // Mark as expired in DB
+        await doc.ref.update({
+          status: 'expired',
+          failCount: 10,
+          updatedAt: new Date()
+        });
+        invalidateCookieCache();
+      }
+    }
+    console.log('[Cookies Background Checker] Cookie verification cycle completed.');
+  } catch (err) {
+    console.error('[Cookies Background Checker] Verification error:', err.message);
+  }
+}
+
+// Run verification every 1 hour (3,600,000 ms)
+setInterval(runPeriodicCookieVerification, 60 * 60 * 1000);
+
+// Delay first check by 15 seconds after startup to ensure system boot is stable
+setTimeout(runPeriodicCookieVerification, 15000);
+
 // Export both the router and the cookie getters/helpers
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
@@ -1079,3 +1155,5 @@ module.exports.getActiveCookies = getActiveCookies;
 module.exports.getCookiesByTier = getCookiesByTier;
 module.exports.selectActiveCookie = selectActiveCookie;
 module.exports.selectCookieForUser = selectCookieForUser;
+module.exports.getCachedActiveCookies = getCachedActiveCookies;
+module.exports.invalidateCookieCache = invalidateCookieCache;

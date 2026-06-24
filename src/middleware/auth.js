@@ -52,7 +52,7 @@ function checkAuth(required = true) {
       
       let userProfile = {};
       if (userDoc.exists) {
-        userProfile = userDoc.data();
+        userProfile = { uid: userDoc.id, ...userDoc.data() };
       } else {
         // First-time registration or login sync fallback
         userProfile = {

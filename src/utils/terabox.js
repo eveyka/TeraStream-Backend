@@ -1,6 +1,6 @@
 const axios = require('axios');
 const crypto = require('crypto');
-const { selectWorkerUrl } = require('./workerPool');
+const { selectWorkerUrl, blacklistWorker } = require('./workerPool');
 
 const metadataCache = new Map();
 
@@ -259,7 +259,7 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
   if (customProxy) {
     console.log(`[Parser] Routing resolver via CF Worker: ${customProxy}`);
     try {
-      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
+      const resolverUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}&secret=${encodeURIComponent(SECRET)}`;
       const resolverResponse = await axios.get(resolverUrl, {
         timeout: 8000,
         headers: { "User-Agent": UA }
@@ -274,9 +274,11 @@ async function resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookie
           fs_id: fid, jsToken, logid, shareid, uk: ukVal, sign, timestamp: tsVal
         };
       }
-      console.warn(`[Parser] CF Worker resolver returned error: ${result.errmsg} (${result.errno}). Trying direct fallback...`);
+      console.warn(`[Parser] CF Worker resolver returned error: ${result.errmsg} (${result.errno}). Blacklisting and trying direct fallback...`);
+      blacklistWorker(customProxy);
     } catch (proxyErr) {
-      console.warn(`[Parser] CF Worker resolver failed: ${proxyErr.message}. Trying direct fallback...`);
+      console.warn(`[Parser] CF Worker resolver failed: ${proxyErr.message}. Blacklisting and trying direct fallback...`);
+      blacklistWorker(customProxy);
     }
   }
 
@@ -396,33 +398,41 @@ async function resolveWithLegacyProxy(shorturl, ndus) {
  * This runs entirely on the Cloudflare edge to bypass local server blocks and latency.
  */
 async function resolveWithCustomProxy(shorturl, ndus, customProxy) {
-  const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}`;
-  const proxyResponse = await axios.get(proxyUrl, {
-    timeout: 8000,
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  try {
+    const proxyUrl = `${customProxy.replace(/\/$/, '')}?mode=resolve&surl=${shorturl}&ndus=${encodeURIComponent(ndus || '')}&secret=${encodeURIComponent(SECRET)}`;
+    const proxyResponse = await axios.get(proxyUrl, {
+      timeout: 8000,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      }
+    });
+
+    const data = proxyResponse.data;
+    if (!data) throw new Error("Custom Proxy response missing data.");
+    if (data.error) {
+      blacklistWorker(customProxy);
+      throw new Error(data.errmsg || "Unknown proxy error");
     }
-  });
 
-  const data = proxyResponse.data;
-  if (!data) throw new Error("Custom Proxy response missing data.");
-  if (data.error) throw new Error(data.errmsg || "Unknown proxy error");
-
-  console.log(`[Parser] Successfully parsed using CUSTOM Edge Proxy!`);
-  return {
-    title: data.title || "Unknown Video.mp4",
-    size: data.size || "0 MB",
-    thumbnail: data.thumbnail || "",
-    dlink: data.dlink,
-    shortUrl: shorturl,
-    fs_id: data.fs_id || "",
-    jsToken: "",
-    logid: "",
-    shareid: data.shareid || "",
-    uk: data.uk || "",
-    sign: data.sign || "",
-    timestamp: data.timestamp || ""
-  };
+    console.log(`[Parser] Successfully parsed using CUSTOM Edge Proxy!`);
+    return {
+      title: data.title || "Unknown Video.mp4",
+      size: data.size || "0 MB",
+      thumbnail: data.thumbnail || "",
+      dlink: data.dlink,
+      shortUrl: shorturl,
+      fs_id: data.fs_id || "",
+      jsToken: "",
+      logid: "",
+      shareid: data.shareid || "",
+      uk: data.uk || "",
+      sign: data.sign || "",
+      timestamp: data.timestamp || ""
+    };
+  } catch (err) {
+    blacklistWorker(customProxy);
+    throw err;
+  }
 }
 
 /**
@@ -654,12 +664,21 @@ function buildThumbnailUrl(protocol, host, videoId) {
  */
 async function verifyTeraBoxCookie(ndus) {
   try {
-    const testShortUrl = "9qoxWdM4yNhAt8qdVMdSVA";
-    const res = await parseTeraBoxLink(testShortUrl, ndus);
-    if (res && res.dlink) {
+    if (!ndus) throw new Error("Cookie value is empty");
+    const response = await axios.get("https://www.1024tera.com/api/user/info", {
+      timeout: 8000,
+      headers: {
+        "Cookie": `ndus=${ndus}`,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.1024tera.com/"
+      }
+    });
+    const data = response.data;
+    if (data && (data.errno === 0 || data.code === 0)) {
       return true;
     }
-    throw new Error("Failed to obtain direct link via parser");
+    const errMsg = data?.errmsg || `errno: ${data?.errno || 'unknown'}`;
+    throw new Error(`TeraBox API returned error: ${errMsg}`);
   } catch (err) {
     throw new Error(`Cookie verification failed: ${err.message}`);
   }
