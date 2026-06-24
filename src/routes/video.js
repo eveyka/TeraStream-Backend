@@ -1285,13 +1285,14 @@ router.get('/search', checkAuth(false), async (req, res) => {
         });
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
       } else if (order === 'forYou') {
+        const seedVal = parseInt(req.query.seed) || 0;
         list.forEach(v => {
           let hash = 0;
           for (let i = 0; i < (v.id || '').length; i++) {
              hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
              hash |= 0;
           }
-          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60));
+          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60)) + seedVal;
           v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
         list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
@@ -1371,13 +1372,14 @@ router.get('/search', checkAuth(false), async (req, res) => {
         list = list.filter(v => v.status !== 'hidden');
 
         // Compute forYou scores
+        const seedVal = parseInt(req.query.seed) || 0;
         list.forEach(v => {
           let hash = 0;
           for (let i = 0; i < (v.id || '').length; i++) {
              hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
              hash |= 0;
           }
-          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60));
+          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60)) + seedVal;
           v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
 
