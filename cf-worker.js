@@ -93,6 +93,11 @@ function cleanCacheKey(rawUrl) {
 /** Check if a response contains a TeraBox JSON error (even with status 200). */
 async function isResponseErrorJson(response) {
   if (!response) return false;
+  const ct = response.headers.get("content-type") || "";
+  // Bypass reading body for binary video streams to prevent memory/CPU exhaustion crashes
+  if (ct.includes("video/") || ct.includes("octet-stream") || ct.includes("application/mp4")) {
+    return false;
+  }
   try {
     const clone = response.clone();
     const text = await clone.text();
@@ -158,6 +163,26 @@ function fetchRange(url, baseHeaders, start, end) {
       cacheKey: `${cleanCacheKey(url)}_r${start}`,
     },
   });
+}
+
+/** Retrieve resolved metadata from Cloudflare cache only (no fetch). */
+async function getMetadataFromCacheOnly(dlink) {
+  const cacheKeyStr = `https://resolved-metadata-cache.local/${encodeURIComponent(cleanCacheKey(dlink))}`;
+  const cacheKey = new Request(cacheKeyStr);
+  const cache = caches.default;
+  try {
+    const cachedResponse = await cache.match(cacheKey);
+    if (cachedResponse) {
+      const data = await cachedResponse.json();
+      if (data && data.finalUrl && data.totalSize) {
+        console.log("[Metadata Cache] Cache HIT (Only):", data.finalUrl, "Size:", data.totalSize);
+        return data;
+      }
+    }
+  } catch (err) {
+    console.warn("[Metadata Cache] Match failed:", err.message);
+  }
+  return null;
 }
 
 /** Retrieve resolved final redirect URL and totalSize from Cloudflare edge cache or resolve. */
@@ -623,6 +648,87 @@ export default {
       }
     }
 
+    // ── MODE: geturl — resolve final CDN URL for direct browser playback ───────
+    // Returns the final TeraBox CDN URL so the browser can play directly,
+    // bypassing the Worker proxy entirely for maximum speed.
+    if (mode === "geturl") {
+      const token = reqUrl.searchParams.get("token");
+      if (!token) {
+        return new Response(JSON.stringify({ error: true, errmsg: "Missing token" }), {
+          status: 400,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+
+      try {
+        const decrypted = await decryptToken(token, secretKey);
+        let dlink = decrypted.dlink ? decrypted.dlink.trim().replace(/^http:\/\//i, 'https://') : null;
+        let ndus = decrypted.ndus;
+        const rawUrl = decrypted.rawUrl;
+
+        // If no dlink, try to resolve from rawUrl via CF edge
+        if (!dlink && rawUrl) {
+          const shorturl = extractShortUrl(rawUrl);
+          if (shorturl) {
+            const edgeResult = await resolveShareLink(shorturl, ndus);
+            if (!edgeResult.error && edgeResult.dlink) {
+              dlink = edgeResult.dlink.trim().replace(/^http:\/\//i, 'https://');
+            }
+          }
+        }
+
+        if (!dlink) {
+          return new Response(JSON.stringify({ error: true, errmsg: "Could not resolve dlink" }), {
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
+        }
+
+        // Check metadata cache first (instant if already resolved)
+        const cached = await getMetadataFromCacheOnly(dlink);
+        if (cached?.finalUrl) {
+          return new Response(JSON.stringify({ error: false, finalUrl: cached.finalUrl, totalSize: cached.totalSize, cached: true }), {
+            headers: corsHeaders({ "Content-Type": "application/json", "Cache-Control": "no-store" })
+          });
+        }
+
+        // Cache miss: resolve redirect chain with a tiny range probe
+        const probeH = new Headers();
+        probeH.set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
+        probeH.set("Referer", getRefererForUrl(dlink));
+        probeH.set("Range", "bytes=0-0");
+        if (ndus) probeH.set("Cookie", `ndus=${ndus}; lang=en;`);
+
+        const { response: probeRes, finalUrl } = await resolveUrl(dlink, probeH);
+
+        if (!finalUrl || !probeRes || probeRes.status >= 400) {
+          return new Response(JSON.stringify({ error: true, errmsg: "Could not resolve final CDN URL" }), {
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
+        }
+
+        // Get total size from content-range
+        let totalSize = 0;
+        const cr = probeRes.headers.get("content-range");
+        if (cr) { const m = cr.match(/\/(\d+)$/); if (m) totalSize = parseInt(m[1]); }
+
+        // Cache resolved metadata for future requests (background)
+        if (totalSize > 0) {
+          ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, totalSize));
+        }
+
+        return new Response(JSON.stringify({ error: false, finalUrl, totalSize, cached: false }), {
+          headers: corsHeaders({ "Content-Type": "application/json", "Cache-Control": "no-store" })
+        });
+
+      } catch (err) {
+        return new Response(JSON.stringify({ error: true, errmsg: err.message }), {
+          status: 500,
+          headers: corsHeaders({ "Content-Type": "application/json" })
+        });
+      }
+    }
+
+
     const token = reqUrl.searchParams.get("token");
 
     if (!token) {
@@ -874,61 +980,79 @@ export default {
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
-        // Large seek → resolve final URL and size from cache or redirects
-        let metadata;
-        try {
-          metadata = await getMetadataWithCache(dlink, teraH);
-        } catch (metaErr) {
-          if (rawUrl) {
-            console.warn(`[Worker] Metadata resolution failed: ${metaErr.message}. Retrying with fresh link...`);
-            try {
-              const fresh = await forceResolveRawUrl();
-              dlink = fresh.dlink;
-              ndus = fresh.ndus;
-              teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
-              teraH.set("Referer", getRefererForUrl(dlink));
-              metadata = await getMetadataWithCache(dlink, teraH);
-            } catch (retryErr) {
-              throw metaErr;
+        // Check cache first for pre-resolved redirect URL to bypass redirect latency
+        let metadata = await getMetadataFromCacheOnly(dlink);
+        let finalUrl;
+        let totalSize = 0;
+        let sr;
+
+        if (metadata) {
+          finalUrl = metadata.finalUrl;
+          totalSize = metadata.totalSize;
+
+          // Cache HIT: direct pass-through using pre-resolved URL (avoids redirect latency)
+          teraH.set("Range", clientRange);
+          sr = await fetch(finalUrl, { headers: teraH });
+        } else {
+          // Cache MISS: Fetch from dlink directly (one request!), follow redirects
+          console.log("[Metadata Cache] Cache MISS on range request. Resolving on-the-fly...");
+          teraH.set("Range", clientRange);
+          const resolveRes = await resolveUrl(dlink, teraH);
+          sr = resolveRes.response;
+          finalUrl = resolveRes.finalUrl;
+          
+          if (sr && sr.status < 400 && isResponseVideo(sr)) {
+            // Get total size from content-range or content-length
+            const cr = sr.headers.get("content-range");
+            if (cr) {
+              const tm = cr.match(/\/(\d+)$/);
+              if (tm) totalSize = parseInt(tm[1]);
             }
-          } else {
-            throw metaErr;
+            if (!totalSize) {
+              const cl = sr.headers.get("content-length");
+              if (cl) totalSize = parseInt(cl);
+            }
+            
+            if (finalUrl && totalSize > 0) {
+              ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, totalSize));
+            }
           }
         }
 
-        let { finalUrl, totalSize } = metadata;
-        const seekEnd  = seekEndRaw !== null ? seekEndRaw : (totalSize > 0 ? totalSize - 1 : seekStart + FIRST_CHUNK_BYTES);
-        const seekSize = seekEnd - seekStart + 1;
-
-        if (seekSize >= MIN_TURBO_BYTES && totalSize > 0) {
-          const stream = await streamPipeline(finalUrl, teraH, seekStart, seekEnd);
-          const sh = new Headers();
-          Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "seek" })).forEach(([k, v]) => sh.set(k, v));
-          sh.set("content-type",   "video/mp4");
-          sh.set("accept-ranges",  "bytes");
-          sh.set("content-range",  `bytes ${seekStart}-${seekEnd}/${totalSize}`);
-          sh.set("content-length", String(seekSize));
-          return new Response(stream, { status: 206, headers: sh });
-        }
-
-        // Fallback: small seek, direct pass-through using pre-resolved URL (avoids redirect latency)
-        teraH.set("Range", clientRange);
-        let sr = await fetch(finalUrl, { headers: teraH });
-        
         let srFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
         if (srFailed && rawUrl) {
-          console.warn(`[Worker] Small seek request failed. Retrying with fresh link...`);
+          console.warn(`[Worker] Range request failed. Retrying with fresh link...`);
           try {
             const fresh = await forceResolveRawUrl();
             dlink = fresh.dlink;
             ndus = fresh.ndus;
             teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
             teraH.set("Referer", getRefererForUrl(dlink));
-            const retryMeta = await getMetadataWithCache(dlink, teraH);
-            finalUrl = retryMeta.finalUrl;
-            sr = await fetch(finalUrl, { headers: teraH });
+            teraH.set("Range", clientRange);
+            
+            // Re-fetch using fresh dlink
+            const retryRes = await resolveUrl(dlink, teraH);
+            sr = retryRes.response;
+            finalUrl = retryRes.finalUrl;
+
+            // Cache retry metadata if successful
+            if (sr && sr.status < 400 && isResponseVideo(sr)) {
+              let retryTotalSize = 0;
+              const cr = sr.headers.get("content-range");
+              if (cr) {
+                const tm = cr.match(/\/(\d+)$/);
+                if (tm) retryTotalSize = parseInt(tm[1]);
+              }
+              if (!retryTotalSize) {
+                const cl = sr.headers.get("content-length");
+                if (cl) retryTotalSize = parseInt(cl);
+              }
+              if (finalUrl && retryTotalSize > 0) {
+                ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, retryTotalSize));
+              }
+            }
           } catch (retryErr) {
-            console.error("[Worker] Small seek fallback retry failed:", retryErr.message);
+            console.error("[Worker] Fallback retry failed:", retryErr.message);
           }
         }
 
