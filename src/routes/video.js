@@ -203,34 +203,46 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
                              errMsg.includes('-6') || 
                              errMsg.includes('-9');
 
-        // Fetch fresh failCount from db to prevent race conditions with reset stats
-        let freshFailCount = 0;
-        try {
-          const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
-          if (freshDoc.exists) {
-            freshFailCount = freshDoc.data().failCount || 0;
+        if (isCookieDead) {
+          // Fetch fresh failCount from db to prevent race conditions with reset stats
+          let freshFailCount = 0;
+          try {
+            const freshDoc = await db.collection('cookies').doc(cookieObj.id).get();
+            if (freshDoc.exists) {
+              freshFailCount = freshDoc.data().failCount || 0;
+            }
+          } catch (readErr) {
+            console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
+            freshFailCount = cookieObj.failCount || 0;
           }
-        } catch (readErr) {
-          console.error(`[Cookies] Failed to read fresh failCount for ${cookieObj.name}:`, readErr.message);
-          freshFailCount = cookieObj.failCount || 0;
-        }
 
-        const newFailCount = freshFailCount + 1;
-        const updates = {
-          requestCount: admin.firestore.FieldValue.increment(1),
-          unsuccessCount: admin.firestore.FieldValue.increment(1),
-          failCount: newFailCount,
-          updatedAt: new Date()
-        };
-        if (newFailCount >= 10) {
-          updates.status = 'expired';
-          console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
+          const newFailCount = freshFailCount + 1;
+          const updates = {
+            requestCount: admin.firestore.FieldValue.increment(1),
+            unsuccessCount: admin.firestore.FieldValue.increment(1),
+            failCount: newFailCount,
+            updatedAt: new Date()
+          };
+          if (newFailCount >= 10) {
+            updates.status = 'expired';
+            console.log(`[Cookies] Cookie "${cookieObj.name}" reached 10 continuous failures. Moving to expired.`);
+          }
+          db.collection('cookies').doc(cookieObj.id).update(updates).then(() => {
+            invalidateCookieCache();
+          }).catch(e => {
+            console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
+          });
+        } else {
+          // For general errors (like link deleted 404, or network timeout), only increment request count stats, don't increment cookie failCount.
+          const updates = {
+            requestCount: admin.firestore.FieldValue.increment(1),
+            unsuccessCount: admin.firestore.FieldValue.increment(1),
+            updatedAt: new Date()
+          };
+          db.collection('cookies').doc(cookieObj.id).update(updates).catch(e => {
+            console.error(`[Cookies] Failed to update request stats for ${cookieObj.name}:`, e.message);
+          });
         }
-        db.collection('cookies').doc(cookieObj.id).update(updates).then(() => {
-          invalidateCookieCache();
-        }).catch(e => {
-          console.error(`[Cookies] Failed to update fail stats for ${cookieObj.name}:`, e.message);
-        });
       }
     }
 
