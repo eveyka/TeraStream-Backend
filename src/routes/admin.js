@@ -9,19 +9,79 @@ const { db, isMock } = require('../config/firebase');
 const { checkAuth, restrictTo } = require('../middleware/auth');
 
 // ─── Runtime NDUS Cookie Store ───────────────────────────────────────────────
-// Fetch all active cookies (status == 'active')
+// Fetch all cookies from Firestore (all statuses)
 async function getActiveCookies() {
   try {
     const snapshot = await db.collection('cookies').get();
     const list = [];
     snapshot.forEach(doc => {
-      list.push(doc.data());
+      list.push({ id: doc.id, ...doc.data() });
     });
     return list;
   } catch (err) {
     console.error('[Admin] Error fetching cookies from Firestore:', err.message);
     return [];
   }
+}
+
+/**
+ * Get active cookies filtered by tier.
+ * Cookies without a 'tier' field default to 'normal' (backward compatible).
+ * @param {'premium'|'normal'} tier
+ */
+async function getCookiesByTier(tier) {
+  const all = await getActiveCookies();
+  return all.filter(c => c.status === 'active' && (c.tier || 'normal') === tier);
+}
+
+/**
+ * Pick a random cookie from a pool, weighted by fewer failures = higher chance.
+ */
+function pickFromPool(pool) {
+  if (pool.length === 0) return null;
+  // Simple random — can be upgraded to weighted later
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+/**
+ * Select the best cookie for a given user based on their plan/tier.
+ * Premium users → premium cookies first → normal fallback
+ * Normal users  → normal cookies first  → premium fallback
+ *
+ * Returns: { value: string, tier: string, cookieId: string }
+ */
+async function selectCookieForUser(user) {
+  const isPremium = user?.plan === 'premium' || user?.role === 'admin';
+  const primaryTier   = isPremium ? 'premium' : 'normal';
+  const fallbackTier  = isPremium ? 'normal'  : 'premium';
+
+  // 1st choice: primary tier
+  const primaryPool = await getCookiesByTier(primaryTier);
+  const primaryPick = pickFromPool(primaryPool);
+  if (primaryPick) {
+    console.log(`[Cookies] Selected ${primaryTier} cookie "${primaryPick.name || primaryPick.id}" for ${isPremium ? 'premium' : 'normal'} user`);
+    return { value: primaryPick.value, tier: primaryTier, cookieId: primaryPick.id };
+  }
+
+  // 2nd choice: fallback tier (other pool)
+  const fallbackPool = await getCookiesByTier(fallbackTier);
+  const fallbackPick = pickFromPool(fallbackPool);
+  if (fallbackPick) {
+    console.log(`[Cookies] Primary tier (${primaryTier}) empty. Falling back to ${fallbackTier} cookie "${fallbackPick.name || fallbackPick.id}"`);
+    return { value: fallbackPick.value, tier: fallbackTier, cookieId: fallbackPick.id };
+  }
+
+  // Last resort: any active cookie regardless of tier
+  const all = await getActiveCookies();
+  const anyActive = all.filter(c => c.status === 'active');
+  const anyPick = pickFromPool(anyActive);
+  if (anyPick) {
+    console.log(`[Cookies] All tiers empty. Using any active cookie "${anyPick.name || anyPick.id}"`);
+    return { value: anyPick.value, tier: anyPick.tier || 'normal', cookieId: anyPick.id };
+  }
+
+  console.warn('[Cookies] No active cookies available at all!');
+  return { value: '', tier: 'none', cookieId: null };
 }
 
 async function getSystemNdusCookie() {
@@ -35,17 +95,17 @@ async function getSystemNdusCookie() {
 }
 
 async function selectActiveCookie(user, options = {}) {
-  const cookies = await getActiveCookies();
-  const active = cookies.filter(c => c.status === 'active');
-  if (active.length === 0) return '';
-  const idx = Math.floor(Math.random() * active.length);
-  return active[idx].value;
+  const { value } = await selectCookieForUser(user);
+  return value;
 }
 
 // Export getters and helpers so video.js can import and use them
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
 module.exports.getActiveCookies = getActiveCookies;
+module.exports.getCookiesByTier = getCookiesByTier;
 module.exports.selectActiveCookie = selectActiveCookie;
+module.exports.selectCookieForUser = selectCookieForUser;
+
 
 // Secure all admin routes
 router.use(checkAuth(true));
@@ -490,7 +550,7 @@ router.get('/cookies', async (req, res) => {
     const snapshot = await db.collection('cookies').get();
     const list = [];
     snapshot.forEach(doc => {
-      list.push(doc.data());
+      list.push({ id: doc.id, ...doc.data() }); // include doc.id for tier toggle
     });
     // Sort by name
     list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -503,10 +563,13 @@ router.get('/cookies', async (req, res) => {
 // 10. POST /api/admin/cookies
 // Add a new cookie
 router.post('/cookies', async (req, res) => {
-  const { name, value } = req.body;
+  const { name, value, tier } = req.body;
   if (!name || !name.trim() || !value || !value.trim()) {
     return res.status(400).json({ status: 'error', message: 'Name and Cookie Value are required.' });
   }
+
+  // Validate tier
+  const cookieTier = tier === 'premium' ? 'premium' : 'normal';
 
   try {
     const cookieId = `ck_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
@@ -514,6 +577,7 @@ router.post('/cookies', async (req, res) => {
       id: cookieId,
       name: name.trim(),
       value: value.trim(),
+      tier: cookieTier,            // ⭐ Store tier in Firestore
       status: 'active',
       failCount: 0,
       requestCount: 0,
@@ -523,7 +587,7 @@ router.post('/cookies', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('cookies').doc(cookieId).set(newCookie);
-    res.status(201).json({ status: 'success', message: 'Cookie added successfully.', data: newCookie });
+    res.status(201).json({ status: 'success', message: `Cookie added as ${cookieTier}.`, data: newCookie });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
   }
@@ -533,7 +597,7 @@ router.post('/cookies', async (req, res) => {
 // Update a cookie's details (or reactivate/fix it)
 router.put('/cookies/:id', async (req, res) => {
   const { id } = req.params;
-  const { name, value, status } = req.body;
+  const { name, value, status, tier } = req.body;
 
   try {
     const docRef = db.collection('cookies').doc(id);
@@ -560,6 +624,11 @@ router.put('/cookies/:id', async (req, res) => {
       updates.successCount = 0;
       updates.unsuccessCount = 0;
       updates.failCount = 0;
+    }
+
+    // Allow tier update (admin can switch premium ↔ normal anytime)
+    if (tier === 'premium' || tier === 'normal') {
+      updates.tier = tier;
     }
 
     await docRef.update(updates);

@@ -9,7 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie, getSystemNdusCookie, getActiveCookies } = require('./admin');
+const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
 
@@ -119,8 +119,13 @@ async function recordCookieFailure(ndusValue) {
 }
 
 /**
- * Resolves a TeraBox link using a rotation pool of active cookies.
- * Automatically tracks consecutive failures and auto-expires cookies after 5 fails.
+ * Resolves a TeraBox link using a tiered rotation pool of active cookies.
+ *
+ * Tier logic (no speed impact on happy path):
+ *   Premium user → Premium cookies first → Normal cookies fallback
+ *   Normal  user → Normal  cookies first → Premium cookies fallback
+ *
+ * Automatically tracks failures and auto-expires cookies after 10 fails.
  */
 async function parseWithCookieRotation(url, reqCookie = null, user = null, options = {}) {
   // If the request explicitly provides a custom cookie (e.g. user overrides via headers/body)
@@ -131,7 +136,6 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   }
 
   const allCookies = await getActiveCookies();
-  // Filter by status active and sort by updatedAt ascending to execute strict Round-Robin rotation
   const activeCookies = allCookies
     .filter(c => c.status === 'active')
     .sort((a, b) => {
@@ -146,6 +150,23 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return { parsedData, activeCookie: '' };
   }
 
+  // ── Determine tiered pools based on user type ──────────────────────────────
+  const isPremium = user?.plan === 'premium' || user?.role === 'admin';
+  const primaryTier  = isPremium ? 'premium' : 'normal';
+  const fallbackTier = isPremium ? 'normal'  : 'premium';
+
+  const primaryPool  = activeCookies.filter(c => (c.tier || 'normal') === primaryTier);
+  const fallbackPool = activeCookies.filter(c => (c.tier || 'normal') === fallbackTier);
+
+  // If no tiered cookies exist yet (all untouched), run the full pool (backward compatible)
+  const orderedPools = primaryPool.length > 0 || fallbackPool.length > 0
+    ? [
+        { pool: primaryPool,  label: `${primaryTier} (primary)` },
+        { pool: fallbackPool, label: `${fallbackTier} (fallback)` }
+      ]
+    : [{ pool: activeCookies, label: 'all (no-tier)' }];
+
+  // ── Sequential execution: try each pool in order ───────────────────────────
   const executePool = async (pool, poolName) => {
     if (pool.length === 0) throw new Error(`Empty ${poolName} pool`);
     
@@ -153,10 +174,10 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
 
     for (const cookieObj of pool) {
       try {
-        console.log(`[Cookies] Attempting sequentially with ${poolName} cookie: ${cookieObj.name} (id: ${cookieObj.id}, current fails: ${cookieObj.failCount})`);
+        console.log(`[Cookies] Trying ${poolName} cookie: "${cookieObj.name}" (fails: ${cookieObj.failCount || 0})`);
         const parsedData = await parseTeraBoxLink(url, cookieObj.value, options);
 
-        // Increment requestCount and successCount atomically, reset failCount
+        // Success — reset failCount, increment counters
         const updates = {
           requestCount: admin.firestore.FieldValue.increment(1),
           successCount: admin.firestore.FieldValue.increment(1),
@@ -210,15 +231,21 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
       }
     }
 
-    throw lastError || new Error(`All active cookies failed to resolve the TeraBox link.`);
+    throw lastError || new Error(`All cookies in ${poolName} pool failed.`);
   };
 
-  try {
-    const result = await executePool(activeCookies, 'Active-Cookies');
-    return result;
-  } catch (error) {
-    throw error;
+  // Try primary tier → then fallback tier
+  for (const { pool, label } of orderedPools) {
+    if (pool.length === 0) continue;
+    try {
+      const result = await executePool(pool, label);
+      return result;
+    } catch (err) {
+      console.warn(`[Cookies] Pool "${label}" exhausted. Trying next pool...`);
+    }
   }
+
+  throw new Error('All cookie pools exhausted. Could not resolve TeraBox link.');
 }
 
 // 1. POST /api/video/parse
