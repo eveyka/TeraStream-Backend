@@ -31,7 +31,7 @@ async function getActiveCookies() {
  */
 async function getCookiesByTier(tier) {
   const all = await getActiveCookies();
-  return all.filter(c => c.status === 'active' && (c.tier || 'normal') === tier);
+  return all.filter(c => c.status === 'active' && (c.tier || c.cookieType || 'normal') === tier);
 }
 
 /**
@@ -51,7 +51,7 @@ function pickFromPool(pool) {
  * Returns: { value: string, tier: string, cookieId: string }
  */
 async function selectCookieForUser(user) {
-  const isPremium = user?.plan === 'premium' || user?.role === 'admin';
+  const isPremium = user?.plan === 'premium' || user?.role === 'premium' || user?.role === 'admin';
   const primaryTier   = isPremium ? 'premium' : 'normal';
   const fallbackTier  = isPremium ? 'normal'  : 'premium';
 
@@ -99,12 +99,7 @@ async function selectActiveCookie(user, options = {}) {
   return value;
 }
 
-// Export getters and helpers so video.js can import and use them
-module.exports.getSystemNdusCookie = getSystemNdusCookie;
-module.exports.getActiveCookies = getActiveCookies;
-module.exports.getCookiesByTier = getCookiesByTier;
-module.exports.selectActiveCookie = selectActiveCookie;
-module.exports.selectCookieForUser = selectCookieForUser;
+// Helpers used inside routes or by video.js
 
 
 // Secure all admin routes
@@ -1081,4 +1076,6 @@ router.put('/settings', async (req, res) => {
 module.exports = router;
 module.exports.getSystemNdusCookie = getSystemNdusCookie;
 module.exports.getActiveCookies = getActiveCookies;
+module.exports.getCookiesByTier = getCookiesByTier;
 module.exports.selectActiveCookie = selectActiveCookie;
+module.exports.selectCookieForUser = selectCookieForUser;

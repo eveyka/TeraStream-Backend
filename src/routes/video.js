@@ -151,12 +151,12 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   }
 
   // ── Determine tiered pools based on user type ──────────────────────────────
-  const isPremium = user?.plan === 'premium' || user?.role === 'admin';
+  const isPremium = user?.plan === 'premium' || user?.role === 'premium' || user?.role === 'admin';
   const primaryTier  = isPremium ? 'premium' : 'normal';
   const fallbackTier = isPremium ? 'normal'  : 'premium';
 
-  const primaryPool  = activeCookies.filter(c => (c.tier || 'normal') === primaryTier);
-  const fallbackPool = activeCookies.filter(c => (c.tier || 'normal') === fallbackTier);
+  const primaryPool  = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === primaryTier);
+  const fallbackPool = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === fallbackTier);
 
   // If no tiered cookies exist yet (all untouched), run the full pool (backward compatible)
   const orderedPools = primaryPool.length > 0 || fallbackPool.length > 0
