@@ -384,9 +384,9 @@ async function resolveShareLink(shorturl, ndus) {
   let listData = null;
   let successDomain = "www.1024tera.com";
 
-  // Step 1: Call share/list using rotated domains with Mobile headers
+  // Step 1: Call share/list using rotated domains with Mobile headers (Emulate Android clienttype=3)
   for (const domain of domains) {
-    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
+    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc&clienttype=3&channel=googleplay`;
     try {
       console.log(`[Worker] Fetching list from: ${domain}`);
       const listRes = await fetch(listUrl, {
@@ -461,8 +461,9 @@ async function resolveShareLink(shorturl, ndus) {
   }
 
   // Step 2: Get streaming/download link via /share/download (No HTML scraping!)
+  // Configured to emulate Android app query parameters instead of web browser parameters
   if (sign && shareid && ukVal && fid) {
-    const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
+    const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&clienttype=3&channel=googleplay&web=0`;
     try {
       console.log(`[Worker] Fetching download link from: ${successDomain}`);
       let dlRes = await fetch(dlUrl, {
