@@ -34,6 +34,36 @@ const httpAgent = new http.Agent({
 // Default system cookie — no hardcoded fallback
 const DEFAULT_NDUS = '';
 
+// In-memory cache to save Firestore reads on expensive compilation queries
+const memoryCache = {
+  trending: {
+    data: null,
+    timestamp: 0,
+    ttl: 30 * 60 * 1000 // Increased to 30 minutes TTL
+  },
+  forYou: {
+    data: null,
+    timestamp: 0,
+    ttl: 15 * 60 * 1000 // Increased to 15 minutes TTL
+  },
+  searchBase: {
+    data: null,
+    timestamp: 0,
+    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
+  },
+  latestBase: {
+    data: null, // holds { list, nextLastKey }
+    timestamp: 0,
+    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
+  },
+  popularBase: {
+    data: null, // holds { list, nextLastKey }
+    timestamp: 0,
+    ttl: 60 * 60 * 1000 // Increased to 60 minutes TTL
+  },
+  details: new Map() // In-memory cache for video document details
+};
+
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
  */
@@ -1338,35 +1368,7 @@ router.post('/report', checkAuth(false), async (req, res) => {
   }
 });
 
-// In-memory cache to save Firestore reads on expensive compilation queries
-const memoryCache = {
-  trending: {
-    data: null,
-    timestamp: 0,
-    ttl: 30 * 60 * 1000 // Increased to 30 minutes TTL
-  },
-  forYou: {
-    data: null,
-    timestamp: 0,
-    ttl: 15 * 60 * 1000 // Increased to 15 minutes TTL
-  },
-  searchBase: {
-    data: null,
-    timestamp: 0,
-    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
-  },
-  latestBase: {
-    data: null, // holds { list, nextLastKey }
-    timestamp: 0,
-    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
-  },
-  popularBase: {
-    data: null, // holds { list, nextLastKey }
-    timestamp: 0,
-    ttl: 60 * 60 * 1000 // Increased to 60 minutes TTL
-  },
-  details: new Map() // In-memory cache for video document details
-};
+// Note: memoryCache moved to top of file to prevent ReferenceErrors during initialization
 
 // 6. GET /api/video/search
 // Search public cached videos with pagination
