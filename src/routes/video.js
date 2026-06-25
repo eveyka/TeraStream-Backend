@@ -1134,6 +1134,13 @@ router.get('/details', checkAuth(false), async (req, res) => {
   const { id, forceRefresh } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
+  if (forceRefresh === 'true') {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  } else {
+    res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=120');
+    res.setHeader('Vary', 'Accept-Encoding, X-Terabox-Cookie, Authorization');
+  }
+
   try {
     // Limit check
     const limitCheck = await checkLimit(req.user, id, req.ip);
@@ -1250,6 +1257,35 @@ router.post('/report', checkAuth(false), async (req, res) => {
   }
 });
 
+// In-memory cache to save Firestore reads on expensive compilation queries
+const memoryCache = {
+  trending: {
+    data: null,
+    timestamp: 0,
+    ttl: 10 * 60 * 1000 // 10 minutes TTL
+  },
+  forYou: {
+    data: null,
+    timestamp: 0,
+    ttl: 5 * 60 * 1000 // 5 minutes TTL
+  },
+  searchBase: {
+    data: null,
+    timestamp: 0,
+    ttl: 3 * 60 * 1000 // 3 minutes TTL (base list of recent videos to search on)
+  },
+  latestBase: {
+    data: null, // holds { list, nextLastKey }
+    timestamp: 0,
+    ttl: 2 * 60 * 1000 // 2 minutes TTL
+  },
+  popularBase: {
+    data: null, // holds { list, nextLastKey }
+    timestamp: 0,
+    ttl: 5 * 60 * 1000 // 5 minutes TTL
+  }
+};
+
 // 6. GET /api/video/search
 // Search public cached videos with pagination
 router.get('/search', checkAuth(false), async (req, res) => {
@@ -1257,19 +1293,40 @@ router.get('/search', checkAuth(false), async (req, res) => {
   const limitVal = parseInt(limit) || 30;
 
   try {
+    if (req.query.forceRefresh === 'true') {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=60');
+      res.setHeader('Vary', 'Accept-Encoding, X-Terabox-Cookie, Authorization');
+    }
+
     let list = [];
     let nextLastKey = null;
 
     if (query && query.trim()) {
-      // For text query, pull a larger batch and filter in-memory since Firestore doesn't support full-text search
-      const snapshot = await db.collection('videos')
-        .orderBy('parsedAt', 'desc')
-        .limit(300)
-        .get();
+      const now = Date.now();
+      const cacheEntry = memoryCache.searchBase;
+      let cachedList = null;
 
-      snapshot.forEach(doc => {
-        list.push(doc.data());
-      });
+      if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
+        cachedList = cacheEntry.data;
+      } else {
+        console.log('[Firestore Cache] Loading 300 recent videos for text search...');
+        const snapshot = await db.collection('videos')
+          .orderBy('parsedAt', 'desc')
+          .limit(300)
+          .get();
+
+        const rawList = [];
+        snapshot.forEach(doc => {
+          rawList.push(doc.data());
+        });
+        cacheEntry.data = rawList;
+        cacheEntry.timestamp = now;
+        cachedList = rawList;
+      }
+
+      list = [...cachedList];
 
       const q = query.toLowerCase().trim();
       list = list.filter(v => (v.title || '').toLowerCase().includes(q));
@@ -1278,7 +1335,6 @@ router.get('/search', checkAuth(false), async (req, res) => {
       if (order === 'viewsCount') {
         list.sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
       } else if (order === 'trending') {
-        const now = Date.now();
         list.forEach(v => {
           const ageHours = (now - getParsedAtMs(v.parsedAt)) / (3600 * 1000);
           v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
@@ -1307,44 +1363,47 @@ router.get('/search', checkAuth(false), async (req, res) => {
       list = list.slice(0, limitVal);
     } else {
       if (order === 'trending') {
-        // Fetch top 500 videos by viewsCount to find actual trending content
-        const snapshot = await db.collection('videos')
-          .orderBy('viewsCount', 'desc')
-          .limit(500)
-          .get();
+        const now = Date.now();
+        const cacheEntry = memoryCache.trending;
+        let cachedList = null;
 
-        snapshot.forEach(doc => {
-          list.push(doc.data());
-        });
+        if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
+          cachedList = cacheEntry.data;
+        } else {
+          console.log('[Firestore Cache] Compiling top 500 trending videos...');
+          const snapshot = await db.collection('videos')
+            .orderBy('viewsCount', 'desc')
+            .limit(500)
+            .get();
 
-        // Filter hidden
+          const rawList = [];
+          snapshot.forEach(doc => {
+            rawList.push(doc.data());
+          });
+          cacheEntry.data = rawList;
+          cacheEntry.timestamp = now;
+          cachedList = rawList;
+        }
+
+        list = [...cachedList];
         list = list.filter(v => v.status !== 'hidden');
 
-        // Trending = views gained in a time window
-        // Videos added recently get a boost multiplier based on how recent they are
-        const now = Date.now();
         const DAY_MS = 24 * 60 * 60 * 1000;
-
         list.forEach(v => {
           const ageMs = now - getParsedAtMs(v.parsedAt);
           const ageDays = ageMs / DAY_MS;
           const views = v.viewsCount || 0;
 
-          // Time-window boost: videos within 7 days get 3x, 30 days get 2x, 90 days get 1.5x, older get 1x
           let timeBoost = 1.0;
           if (ageDays <= 7) timeBoost = 3.0;
           else if (ageDays <= 30) timeBoost = 2.0;
           else if (ageDays <= 90) timeBoost = 1.5;
 
-          // trendingScore = views * timeBoost (old videos with very high views can still trend)
           v.trendingScore = views * timeBoost;
         });
 
-        // Sort by trendingScore descending
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
 
-
-        // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
         if (lastKey) {
           const idx = list.findIndex(v => v.id === lastKey);
@@ -1358,20 +1417,31 @@ router.get('/search', checkAuth(false), async (req, res) => {
         }
         list = paginatedList;
       } else if (order === 'forYou') {
-        // Query the last 200 videos to compute personal/featured scores
-        const snapshot = await db.collection('videos')
-          .orderBy('parsedAt', 'desc')
-          .limit(200)
-          .get();
+        const now = Date.now();
+        const cacheEntry = memoryCache.forYou;
+        let cachedList = null;
 
-        snapshot.forEach(doc => {
-          list.push(doc.data());
-        });
+        if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
+          cachedList = cacheEntry.data;
+        } else {
+          console.log('[Firestore Cache] Compiling top 200 videos for personalized recommendations...');
+          const snapshot = await db.collection('videos')
+            .orderBy('parsedAt', 'desc')
+            .limit(200)
+            .get();
 
-        // Filter hidden
+          const rawList = [];
+          snapshot.forEach(doc => {
+            rawList.push(doc.data());
+          });
+          cacheEntry.data = rawList;
+          cacheEntry.timestamp = now;
+          cachedList = rawList;
+        }
+
+        list = [...cachedList];
         list = list.filter(v => v.status !== 'hidden');
 
-        // Compute forYou scores
         const seedVal = parseInt(req.query.seed) || 0;
         list.forEach(v => {
           let hash = 0;
@@ -1383,10 +1453,8 @@ router.get('/search', checkAuth(false), async (req, res) => {
           v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
 
-        // Sort by forYouScore descending
         list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
 
-        // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
         if (lastKey) {
           const idx = list.findIndex(v => v.id === lastKey);
@@ -1400,37 +1468,84 @@ router.get('/search', checkAuth(false), async (req, res) => {
         }
         list = paginatedList;
       } else {
-        // Efficient cursor pagination
-        let queryRef = db.collection('videos');
+        const now = Date.now();
+        const forceRefresh = req.query.forceRefresh === 'true';
 
-        if (order === 'viewsCount') {
-          queryRef = queryRef.orderBy('viewsCount', 'desc');
-        } else {
-          queryRef = queryRef.orderBy('parsedAt', 'desc');
-        }
+        // Cache the first page of default listings (no lastKey) to reduce landing page reads
+        if (!lastKey && !forceRefresh) {
+          const isPopular = order === 'viewsCount';
+          const cacheEntry = isPopular ? memoryCache.popularBase : memoryCache.latestBase;
 
-        if (lastKey) {
-          const lastDoc = await db.collection('videos').doc(lastKey).get();
-          if (lastDoc.exists) {
-            queryRef = queryRef.startAfter(lastDoc);
+          if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
+            list = [...cacheEntry.data.list];
+            nextLastKey = cacheEntry.data.nextLastKey;
+          } else {
+            console.log(`[Firestore Cache] Compiling first page of ${isPopular ? 'popular' : 'latest'} videos...`);
+            let queryRef = db.collection('videos');
+
+            if (isPopular) {
+              queryRef = queryRef.orderBy('viewsCount', 'desc');
+            } else {
+              queryRef = queryRef.orderBy('parsedAt', 'desc');
+            }
+
+            const fetchLimit = limitVal + 5;
+            queryRef = queryRef.limit(fetchLimit);
+
+            const snapshot = await queryRef.get();
+            const rawList = [];
+            snapshot.forEach(doc => {
+              rawList.push(doc.data());
+            });
+
+            let filteredList = rawList.filter(v => v.status !== 'hidden');
+            filteredList = filteredList.slice(0, limitVal);
+
+            let pageNextLastKey = null;
+            if (filteredList.length >= limitVal) {
+              pageNextLastKey = filteredList[filteredList.length - 1].id;
+            }
+
+            cacheEntry.data = {
+              list: filteredList,
+              nextLastKey: pageNextLastKey
+            };
+            cacheEntry.timestamp = now;
+
+            list = [...filteredList];
+            nextLastKey = pageNextLastKey;
           }
-        }
+        } else {
+          // Normal database pagination if lastKey is provided or forceRefresh is true
+          let queryRef = db.collection('videos');
 
-        // Fetch a bit extra in case some are hidden
-        const fetchLimit = limitVal + 5;
-        queryRef = queryRef.limit(fetchLimit);
+          if (order === 'viewsCount') {
+            queryRef = queryRef.orderBy('viewsCount', 'desc');
+          } else {
+            queryRef = queryRef.orderBy('parsedAt', 'desc');
+          }
 
-        const snapshot = await queryRef.get();
-        snapshot.forEach(doc => {
-          list.push(doc.data());
-        });
+          if (lastKey) {
+            const lastDoc = await db.collection('videos').doc(lastKey).get();
+            if (lastDoc.exists) {
+              queryRef = queryRef.startAfter(lastDoc);
+            }
+          }
 
-        // Filter hidden ones
-        list = list.filter(v => v.status !== 'hidden');
-        list = list.slice(0, limitVal);
+          const fetchLimit = limitVal + 5;
+          queryRef = queryRef.limit(fetchLimit);
 
-        if (list.length >= limitVal) {
-          nextLastKey = list[list.length - 1].id;
+          const snapshot = await queryRef.get();
+          snapshot.forEach(doc => {
+            list.push(doc.data());
+          });
+
+          list = list.filter(v => v.status !== 'hidden');
+          list = list.slice(0, limitVal);
+
+          if (list.length >= limitVal) {
+            nextLastKey = list[list.length - 1].id;
+          }
         }
       }
     }
