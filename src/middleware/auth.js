@@ -1,4 +1,5 @@
 const { auth, db } = require('../config/firebase');
+const { incrementStat } = require('../utils/stats');
 
 /**
  * Robustly parse any Firestore Timestamp / serialised Timestamp / JS Date / ISO string into a JS Date.
@@ -118,6 +119,7 @@ function checkAuth(required = true) {
         if (!userDoc.exists) {
           // Auto-save user record if not present
           await db.collection('users').doc(uid).set(userProfile);
+          await incrementStat('totalUsers', 1);
         } else if (userDoc.data().role !== userProfile.role) {
           // Sync role to database if it changed (e.g. from user to admin)
           await db.collection('users').doc(uid).update({ role: userProfile.role });

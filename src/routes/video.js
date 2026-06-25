@@ -9,6 +9,7 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { incrementStat } = require('../utils/stats');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
@@ -873,6 +874,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
 
     // Increment limit usage on successful stream track
     await incrementLimit(req.user, videoId, req.ip);
+    await incrementStat('totalStreams', 1);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -1008,6 +1010,7 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
     // Increment limit usage on successful download request
     await incrementLimit(req.user, videoId, req.ip);
+    await incrementStat('totalDownloads', 1);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {

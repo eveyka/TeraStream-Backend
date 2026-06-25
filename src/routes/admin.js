@@ -128,32 +128,54 @@ router.use(restrictTo(['admin']));
 // Returns summary statistics for admin dashboard
 router.get('/stats', async (req, res) => {
   try {
-    // Aggregate Total Users
-    const usersSnapshot = await db.collection('users').get();
-    const totalUsers = usersSnapshot.size;
-
-    // Aggregate Total Streams, Downloads, and SaaS Revenue
+    let totalUsers = 0;
     let totalStreams = 0;
     let totalDownloads = 0;
     let totalRevenue = 0;
 
-    usersSnapshot.forEach(doc => {
-      const data = doc.data();
-      if (data.stats) {
-        totalStreams += data.stats.streamsCount || 0;
-        totalDownloads += data.stats.downloadsCount || 0;
-      }
-      if (data.developerPlan && data.developerPlan.pricePaid) {
-        totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
-      }
-    });
+    // Attempt to load from global settings/stats document
+    const statsDoc = await db.collection('settings').doc('stats').get();
+    if (statsDoc.exists) {
+      const statsData = statsDoc.data();
+      totalUsers = statsData.totalUsers || 0;
+      totalStreams = statsData.totalStreams || 0;
+      totalDownloads = statsData.totalDownloads || 0;
+      totalRevenue = statsData.totalRevenue || 0;
+    } else {
+      // First-time fallback / dynamic initialization of counters
+      console.log('[Stats Admin] Global stats doc not found. Compiling metrics from collections...');
+      const usersSnapshot = await db.collection('users').get();
+      totalUsers = usersSnapshot.size;
 
-    // Fallback: Check downloads collection size if stats are empty
-    if (totalDownloads === 0) {
-      try {
-        const dlSnapshot = await db.collection('downloads').get();
-        totalDownloads = dlSnapshot.size;
-      } catch (_) {}
+      usersSnapshot.forEach(doc => {
+        const data = doc.data();
+        if (data.stats) {
+          totalStreams += data.stats.streamsCount || 0;
+          totalDownloads += data.stats.downloadsCount || 0;
+        }
+        if (data.developerPlan && data.developerPlan.pricePaid) {
+          totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
+        }
+        if (data.premiumPlan && data.premiumPlan.pricePaid) {
+          totalRevenue += parseFloat(data.premiumPlan.pricePaid) || 0;
+        }
+      });
+
+      if (totalDownloads === 0) {
+        try {
+          const dlSnapshot = await db.collection('downloads').get();
+          totalDownloads = dlSnapshot.size;
+        } catch (_) {}
+      }
+
+      // Initialize stats document in Firestore
+      await db.collection('settings').doc('stats').set({
+        totalUsers,
+        totalStreams,
+        totalDownloads,
+        totalRevenue
+      });
+      console.log('[Stats Admin] Initialized settings/stats document with current counts.');
     }
 
     // Server Health metrics
@@ -181,7 +203,7 @@ router.get('/stats', async (req, res) => {
     });
   } catch (error) {
     console.error('[Admin API] Stats fetch error:', error.message);
-    res.status(500).json({ status: 'error', message: error.message });
+    res.status(500).json({ status: 'error', message: 'Failed to fetch dashboard statistics.' });
   }
 });
 

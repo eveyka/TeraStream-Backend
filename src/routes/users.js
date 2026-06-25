@@ -4,6 +4,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const { db } = require('../config/firebase');
 const { checkAuth, clearUserCache } = require('../middleware/auth');
+const { incrementStat } = require('../utils/stats');
 
 // Helper to parse Firestore Timestamp / serialized Timestamp / string / Date objects
 const parseExpiryDate = (exp) => {
@@ -79,6 +80,7 @@ router.delete('/profile', checkAuth(true), async (req, res) => {
     // Remove from users collection
     await db.collection('users').doc(uid).delete();
     clearUserCache(uid);
+    await incrementStat('totalUsers', -1);
     
     // In production, we'd also delete their auth record using firebase-admin auth.deleteUser(uid)
     res.json({
@@ -137,6 +139,7 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
       premiumPlan: premiumPlan
     });
     clearUserCache(uid);
+    await incrementStat('totalRevenue', premiumPlan.pricePaid);
 
     // Fetch updated profile
     const updatedDoc = await userRef.get();
@@ -367,6 +370,7 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
       premiumPlan: premiumPlan
     });
     clearUserCache(uid);
+    await incrementStat('totalRevenue', premiumPlan.pricePaid);
 
     // Fetch updated profile
     const updatedDoc = await userRef.get();

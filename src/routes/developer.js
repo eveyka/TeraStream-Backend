@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const axios = require('axios');
 const { db } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
+const { incrementStat } = require('../utils/stats');
 const { checkApiKey } = require('../middleware/apiKey');
 const { parseTeraBoxLink, buildProxyStreamUrl, buildThumbnailUrl } = require('../utils/terabox');
 const { uploadFromUrlToR2, getR2PublicUrl } = require('../utils/r2');
@@ -249,6 +250,7 @@ router.post('/key/verify-payment', checkAuth(true), async (req, res) => {
       apiKey,
       developerPlan
     });
+    await incrementStat('totalRevenue', plan.price || 0);
 
     res.json({
       status: 'success',
