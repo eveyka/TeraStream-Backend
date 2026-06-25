@@ -1694,10 +1694,44 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
-    console.log(`[HLS Playlist] Resolving fresh link...`);
-    const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
-    const freshParsed = resolved.parsedData;
-    const activeCookie = resolved.activeCookie;
+    // Check if we have fresh cached metadata needed for HLS (within 2-hour safety window)
+    const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+    const now = Date.now();
+    const cachedDlinkTs = videoData.dlinkCachedAt
+      ? (videoData.dlinkCachedAt._seconds ? videoData.dlinkCachedAt._seconds * 1000 : new Date(videoData.dlinkCachedAt).getTime())
+      : 0;
+    const cachedDlinkAge = now - cachedDlinkTs;
+
+    const hasFreshCachedMetadata = (
+      videoData.dlink &&
+      cachedDlinkAge < DLINK_CACHE_TTL_MS &&
+      videoData.sign &&
+      videoData.shareid &&
+      videoData.uk &&
+      videoData.timestamp &&
+      videoData.fs_id
+    );
+
+    let freshParsed = null;
+    let activeCookie = activeNdus;
+
+    if (hasFreshCachedMetadata) {
+      console.log(`[HLS Playlist] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Generating sub-playlist instantly.`);
+      freshParsed = {
+        shortUrl: videoData.shortUrl || extractShortUrl(videoData.rawUrl || videoData.shortUrl),
+        uk: videoData.uk,
+        shareid: videoData.shareid,
+        fs_id: videoData.fs_id,
+        sign: videoData.sign,
+        timestamp: videoData.timestamp
+      };
+      activeCookie = videoData.dlinkNdus || activeNdus;
+    } else {
+      console.log(`[HLS Playlist] 🔄 Cache MISS or expired for video ${id}. Resolving via TeraBox API...`);
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+      freshParsed = resolved.parsedData;
+      activeCookie = resolved.activeCookie;
+    }
 
     const host = req.get('host');
     const protocol = getProtocol(req);
