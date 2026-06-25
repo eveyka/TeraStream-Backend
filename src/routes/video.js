@@ -1132,7 +1132,8 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 
 
 // 5. GET /api/video/details
-// Fetch video info from the system and generate a streaming URL using the Raw URL directly (bypassing DB cached link)
+// Fetch video info from the system and generate a streaming URL.
+// OPTIMIZED: Serves instantly from cached dlink. Background-refreshes and caches if stale.
 router.get('/details', checkAuth(false), async (req, res) => {
   const { id, forceRefresh } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
@@ -1158,56 +1159,105 @@ router.get('/details', checkAuth(false), async (req, res) => {
     }
 
     const videoData = doc.data();
-    
+
     // Check if the video is hidden/reported
     if (videoData.status === 'hidden') {
       const isAdmin = req.user && req.user.role === 'admin';
       if (!isAdmin) {
-        return res.status(403).json({ 
-          status: 'error', 
-          message: 'This video has been reported and is currently under moderator review.' 
+        return res.status(403).json({
+          status: 'error',
+          message: 'This video has been reported and is currently under moderator review.'
         });
       }
     }
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const customCookie = req.headers['x-terabox-cookie'] || null;
-    const activeNdus = customCookie || systemNdus || '';
-
-    // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
-    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh})`);
-    
-    let freshDlink = "";
-    let resolvedCookie = activeNdus;
-    let freshParsed = null;
     const workerUrl = selectWorkerUrl();
-    try {
-      const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
-      freshParsed = resolved.parsedData;
-      freshDlink = freshParsed.dlink || "";
-      resolvedCookie = resolved.activeCookie || activeNdus;
-    } catch (parseErr) {
-      console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ⚡ INSTANT DLINK CACHE CHECK
+    // TeraBox dlinks expire every ~8 hours. We cache them on the video document
+    // with a 2-hour safety window. This turns the 5-10s TeraBox API call into
+    // a near-zero-cost Firestore field read.
+    // ═══════════════════════════════════════════════════════════════════════════
+    const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+    const now = Date.now();
+
+    let freshDlink = '';
+    let resolvedCookie = '';
+    let cachedMeta = { sign: '', shareid: '', uk: '', timestamp: '' };
+
+    const cachedDlinkTs = videoData.dlinkCachedAt
+      ? (videoData.dlinkCachedAt._seconds ? videoData.dlinkCachedAt._seconds * 1000 : new Date(videoData.dlinkCachedAt).getTime())
+      : 0;
+    const cachedDlinkAge = now - cachedDlinkTs;
+
+    const hasFreshCachedDlink = (
+      !customCookie &&
+      forceRefresh !== 'true' &&
+      videoData.dlink &&
+      cachedDlinkAge < DLINK_CACHE_TTL_MS
+    );
+
+    if (hasFreshCachedDlink) {
+      // ✅ INSTANT PATH: dlink is cached and fresh — no TeraBox API call needed (~50ms total)
+      console.log(`[Details API] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Serving instantly.`);
+      freshDlink = videoData.dlink;
+      resolvedCookie = videoData.dlinkNdus || '';
+      cachedMeta = {
+        sign: videoData.sign || '',
+        shareid: videoData.shareid || '',
+        uk: videoData.uk || '',
+        timestamp: videoData.timestamp || ''
+      };
+    } else {
+      // 🔄 CACHE MISS PATH: Return immediately using rawUrl proxy token.
+      // The stream endpoint handles rawUrl resolution on first buffer request.
+      // Simultaneously, trigger a background dlink refresh so next request is instant.
+      console.log(`[Details API] 🔄 Cache MISS for video ${id}. Returning rawUrl proxy; background refresh started.`);
+
+      const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+      resolvedCookie = systemNdus || '';
+
+      // NON-BLOCKING: Refresh dlink in background — does not delay this response
+      parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl })
+        .then((resolved) => {
+          const newDlink = resolved.parsedData?.dlink || '';
+          const newCookie = resolved.activeCookie || '';
+          const parsed = resolved.parsedData || {};
+          if (newDlink) {
+            docRef.update({
+              dlink: newDlink,
+              dlinkNdus: newCookie,
+              dlinkCachedAt: new Date(),
+              sign: parsed.sign || videoData.sign || '',
+              shareid: parsed.shareid || videoData.shareid || '',
+              uk: parsed.uk || videoData.uk || '',
+              timestamp: parsed.timestamp || videoData.timestamp || ''
+            }).catch(e => console.warn(`[Details API] Failed to persist cached dlink for ${id}:`, e.message));
+            console.log(`[Details API] ✅ Background dlink cached for video ${id}. Next visit will be instant.`);
+          }
+        })
+        .catch(e => console.warn(`[Details API] Background dlink refresh failed for ${id}:`, e.message));
     }
 
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
-    // Return the dynamically generated video details immediately
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
-      dlink: freshDlink, // return resolved direct link for downloader or native players
+      dlink: freshDlink,
       activeCookie: resolvedCookie,
-      uk: freshParsed ? (freshParsed.uk || "") : "",
-      shareid: freshParsed ? (freshParsed.shareid || "") : "",
-      sign: freshParsed ? (freshParsed.sign || "") : "",
-      timestamp: freshParsed ? (freshParsed.timestamp || "") : ""
+      uk: cachedMeta.uk,
+      shareid: cachedMeta.shareid,
+      sign: cachedMeta.sign,
+      timestamp: cachedMeta.timestamp
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
