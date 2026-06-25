@@ -1057,12 +1057,24 @@ router.post('/reports/resolve', async (req, res) => {
       const videoDoc = await videoRef.get();
       if (videoDoc.exists) {
         await videoRef.update({ status: 'public' });
+        try {
+          const videoRouter = require('./video');
+          if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
+            videoRouter.clearDetailsCache(videoId);
+          }
+        } catch (_) {}
       }
       await reportRef.update({ status: 'resolved', resolvedAt: new Date() });
       res.json({ status: 'success', message: 'Video status restored to public view.' });
     } else if (action === 'delete') {
       // Delete video document from collection
       await db.collection('videos').doc(videoId).delete();
+      try {
+        const videoRouter = require('./video');
+        if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
+          videoRouter.clearDetailsCache(videoId);
+        }
+      } catch (_) {}
       await reportRef.update({ status: 'deleted', resolvedAt: new Date() });
       res.json({ status: 'success', message: 'Video permanently deleted from the database.' });
     } else {
@@ -1085,6 +1097,12 @@ router.delete('/video/:id', async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Video not found.' });
     }
     await videoRef.delete();
+    try {
+      const videoRouter = require('./video');
+      if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
+        videoRouter.clearDetailsCache(id);
+      }
+    } catch (_) {}
     res.json({ status: 'success', message: 'Video cached record deleted successfully.' });
   } catch (error) {
     console.error('[Admin API] Delete video error:', error.message);
@@ -1126,6 +1144,12 @@ router.put('/video/:id', upload.single('thumbnail'), async (req, res) => {
 
     if (Object.keys(updates).length > 0) {
       await videoRef.update(updates);
+      try {
+        const videoRouter = require('./video');
+        if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
+          videoRouter.clearDetailsCache(id);
+        }
+      } catch (_) {}
     }
 
     res.json({
@@ -1172,6 +1196,12 @@ router.put('/settings', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('settings').doc('global').set(updates, { merge: true });
+    try {
+      const limitsUtil = require('../utils/limits');
+      if (limitsUtil && typeof limitsUtil.clearSettingsCache === 'function') {
+        limitsUtil.clearSettingsCache();
+      }
+    } catch (_) {}
     res.json({ status: 'success', message: 'Global system settings updated successfully.', data: updates });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });

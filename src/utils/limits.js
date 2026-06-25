@@ -1,6 +1,44 @@
 const crypto = require('crypto');
 const { db } = require('../config/firebase');
 
+let cachedGlobalSettings = null;
+let cachedSettingsTimestamp = 0;
+const SETTINGS_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+
+async function getGlobalSettings() {
+  const now = Date.now();
+  if (cachedGlobalSettings && (now - cachedSettingsTimestamp < SETTINGS_CACHE_TTL)) {
+    return cachedGlobalSettings;
+  }
+  try {
+    const settingsDoc = await db.collection('settings').doc('global').get();
+    const globalSettings = settingsDoc.exists ? settingsDoc.data() : {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+    cachedGlobalSettings = globalSettings;
+    cachedSettingsTimestamp = now;
+    return globalSettings;
+  } catch (error) {
+    console.error('[Limits Utility] Error fetching settings, using fallback:', error.message);
+    return cachedGlobalSettings || {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+  }
+}
+
+function clearSettingsCache() {
+  cachedGlobalSettings = null;
+  cachedSettingsTimestamp = 0;
+}
+
 /**
  * Checks if a user or guest has exceeded their video limits.
  * @param {Object} user - The authenticated user object (from checkAuth).
@@ -19,15 +57,8 @@ async function checkLimit(user, videoId, ipAddress = null) {
     try {
       const ipHash = crypto.createHash('md5').update(ipAddress).digest('hex');
 
-      // Fetch global settings
-      const settingsDoc = await db.collection('settings').doc('global').get();
-      const globalSettings = settingsDoc.exists ? settingsDoc.data() : {
-        guestVideoLimit: 5,
-        userVideoLimit: 100,
-        limitResetDays: 1,
-        adsPercentage: 100,
-        freeAccessActive: true
-      };
+      // Fetch global settings (cached in-memory)
+      const globalSettings = await getGlobalSettings();
 
       // If free access is not active, skip checks
       if (!globalSettings.freeAccessActive) {
@@ -88,15 +119,8 @@ async function checkLimit(user, videoId, ipAddress = null) {
   }
 
   try {
-    // Fetch global settings
-    const settingsDoc = await db.collection('settings').doc('global').get();
-    const globalSettings = settingsDoc.exists ? settingsDoc.data() : {
-      guestVideoLimit: 5,
-      userVideoLimit: 100,
-      limitResetDays: 1,
-      adsPercentage: 100,
-      freeAccessActive: true
-    };
+    // Fetch global settings (cached in-memory)
+    const globalSettings = await getGlobalSettings();
 
     if (!globalSettings.freeAccessActive) {
       return { allowed: true };
@@ -198,5 +222,6 @@ async function incrementLimit(user, videoId, ipAddress = null) {
 
 module.exports = {
   checkLimit,
-  incrementLimit
+  incrementLimit,
+  clearSettingsCache
 };

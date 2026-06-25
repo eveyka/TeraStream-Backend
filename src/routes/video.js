@@ -1152,13 +1152,22 @@ router.get('/details', checkAuth(false), async (req, res) => {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
 
+    // In-memory cache check to prevent Firestore reads on active playbacks
     const docRef = db.collection('videos').doc(id);
-    const doc = await docRef.get();
-    if (!doc.exists) {
-      return res.status(404).json({ status: 'error', message: 'Video details not found' });
-    }
+    const now = Date.now();
+    let videoData = null;
+    const cachedEntry = memoryCache.details.get(id);
 
-    const videoData = doc.data();
+    if (cachedEntry && (now - cachedEntry.timestamp < 10 * 60 * 1000)) { // 10 minutes TTL
+      videoData = cachedEntry.data;
+    } else {
+      const doc = await docRef.get();
+      if (!doc.exists) {
+        return res.status(404).json({ status: 'error', message: 'Video details not found' });
+      }
+      videoData = doc.data();
+      memoryCache.details.set(id, { data: videoData, timestamp: now });
+    }
 
     // Check if the video is hidden/reported
     if (videoData.status === 'hidden') {
@@ -1237,7 +1246,12 @@ router.get('/details', checkAuth(false), async (req, res) => {
               shareid: parsed.shareid || videoData.shareid || '',
               uk: parsed.uk || videoData.uk || '',
               timestamp: parsed.timestamp || videoData.timestamp || ''
-            }).catch(e => console.warn(`[Details API] Failed to persist cached dlink for ${id}:`, e.message));
+            })
+            .then(() => {
+              // Evict the stale document from the in-memory cache to force-reload next request
+              memoryCache.details.delete(id);
+            })
+            .catch(e => console.warn(`[Details API] Failed to persist cached dlink for ${id}:`, e.message));
             console.log(`[Details API] ✅ Background dlink cached for video ${id}. Next visit will be instant.`);
           }
         })
@@ -1282,8 +1296,9 @@ router.post('/report', checkAuth(false), async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Video not found.' });
     }
 
-    // Instantly update status of the video to hidden
+    // Instantly update status of the video to hidden and evict from details cache
     await videoRef.update({ status: 'hidden' });
+    memoryCache.details.delete(videoId);
 
     // Save report document
     const reportId = `rep_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
@@ -1315,28 +1330,29 @@ const memoryCache = {
   trending: {
     data: null,
     timestamp: 0,
-    ttl: 10 * 60 * 1000 // 10 minutes TTL
+    ttl: 30 * 60 * 1000 // Increased to 30 minutes TTL
   },
   forYou: {
     data: null,
     timestamp: 0,
-    ttl: 5 * 60 * 1000 // 5 minutes TTL
+    ttl: 15 * 60 * 1000 // Increased to 15 minutes TTL
   },
   searchBase: {
     data: null,
     timestamp: 0,
-    ttl: 3 * 60 * 1000 // 3 minutes TTL (base list of recent videos to search on)
+    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
   },
   latestBase: {
     data: null, // holds { list, nextLastKey }
     timestamp: 0,
-    ttl: 2 * 60 * 1000 // 2 minutes TTL
+    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
   },
   popularBase: {
     data: null, // holds { list, nextLastKey }
     timestamp: 0,
-    ttl: 5 * 60 * 1000 // 5 minutes TTL
-  }
+    ttl: 60 * 60 * 1000 // Increased to 60 minutes TTL
+  },
+  details: new Map() // In-memory cache for video document details
 };
 
 // 6. GET /api/video/search
@@ -1772,6 +1788,12 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     }
   }
 });
+
+router.clearDetailsCache = (videoId) => {
+  if (memoryCache && memoryCache.details) {
+    memoryCache.details.delete(videoId);
+  }
+};
 
 router.parseWithCookieRotation = parseWithCookieRotation;
 
