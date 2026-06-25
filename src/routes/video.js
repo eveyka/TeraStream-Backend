@@ -1154,7 +1154,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     // In-memory cache check to prevent Firestore reads on active playbacks
     const docRef = db.collection('videos').doc(id);
-    const now = Date.now();
+    let now = Date.now();
     let videoData = null;
     const cachedEntry = memoryCache.details.get(id);
 
@@ -1193,7 +1193,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     // a near-zero-cost Firestore field read.
     // ═══════════════════════════════════════════════════════════════════════════
     const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
-    const now = Date.now();
+    now = Date.now();
 
     let freshDlink = '';
     let resolvedCookie = '';
