@@ -380,12 +380,18 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
 
     // 2. If it does not exist in R2, fetch the raw metadata to resolve from TeraBox
     const docRef = db.collection('videos').doc(id);
-    const doc = await docRef.get();
-    if (!doc.exists) {
-      return res.status(404).send('Video not found');
+    let videoData = null;
+    const cachedEntry = memoryCache.details.get(id);
+    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
+      videoData = cachedEntry.data;
+    } else {
+      const doc = await docRef.get();
+      if (!doc.exists) {
+        return res.status(404).send('Video not found');
+      }
+      videoData = doc.data();
+      memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
     }
-
-    const videoData = doc.data();
 
     if (videoData.rawUrl || videoData.shortUrl) {
       console.log(`[Thumbnail API] Video ${id} not found in R2. Resolving from TeraBox on-the-fly...`);
@@ -460,14 +466,21 @@ router.get('/stream', async (req, res) => {
   // Retrieve rawUrl from Firestore if missing but videoId is available
   if (!rawUrl && videoId) {
     try {
-      const doc = await db.collection('videos').doc(videoId).get();
-      if (doc.exists) {
-        const data = doc.data();
-        rawUrl = data.rawUrl || data.shortUrl || null;
-        console.log(`[Video Proxy] Pre-loaded rawUrl from Firestore videos collection: ${rawUrl}`);
+      const cachedEntry = memoryCache.details.get(videoId);
+      if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
+        rawUrl = cachedEntry.data.rawUrl || cachedEntry.data.shortUrl || null;
+        console.log(`[Video Proxy] Loaded rawUrl from memoryCache for videoId ${videoId}: ${rawUrl}`);
+      } else {
+        const doc = await db.collection('videos').doc(videoId).get();
+        if (doc.exists) {
+          const data = doc.data();
+          rawUrl = data.rawUrl || data.shortUrl || null;
+          memoryCache.details.set(videoId, { data, timestamp: Date.now() });
+          console.log(`[Video Proxy] Pre-loaded rawUrl from Firestore and cached: ${rawUrl}`);
+        }
       }
     } catch (dbErr) {
-      console.error(`[Video Proxy] Failed to fetch rawUrl from DB for videoId ${videoId}:`, dbErr.message);
+      console.error(`[Video Proxy] Failed to fetch rawUrl for videoId ${videoId}:`, dbErr.message);
     }
   }
 
@@ -1672,9 +1685,20 @@ router.get('/resolve-internal', async (req, res) => {
 router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
   const { id } = req.params;
   try {
-    const videoRef = db.collection('videos').doc(id);
-    const videoDoc = await videoRef.get();
-    if (!videoDoc.exists) {
+    let exists = false;
+    const cachedEntry = memoryCache.details.get(id);
+    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
+      exists = true;
+    } else {
+      const videoRef = db.collection('videos').doc(id);
+      const videoDoc = await videoRef.get();
+      if (videoDoc.exists) {
+        exists = true;
+        memoryCache.details.set(id, { data: videoDoc.data(), timestamp: Date.now() });
+      }
+    }
+
+    if (!exists) {
       return res.status(404).send('#EXTM3U\n#ERROR: Video not found');
     }
 
@@ -1699,14 +1723,20 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     return res.status(400).send('#EXTM3U\n#ERROR: Missing id or quality parameter');
   }
 
+  let videoData = null;
   try {
-    const videoRef = db.collection('videos').doc(id);
-    const videoDoc = await videoRef.get();
-    if (!videoDoc.exists) {
-      return res.status(404).send('#EXTM3U\n#ERROR: Video details not found');
+    const cachedEntry = memoryCache.details.get(id);
+    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
+      videoData = cachedEntry.data;
+    } else {
+      const videoRef = db.collection('videos').doc(id);
+      const videoDoc = await videoRef.get();
+      if (!videoDoc.exists) {
+        return res.status(404).send('#EXTM3U\n#ERROR: Video details not found');
+      }
+      videoData = videoDoc.data();
+      memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
     }
-
-    const videoData = videoDoc.data();
     const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
@@ -1764,11 +1794,16 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     console.warn(`[HLS Playlist] Redirecting to progressive fallback for video ${id}`);
     
     try {
-      const docRef = db.collection('videos').doc(id);
-      const videoDoc = await docRef.get();
-      if (videoDoc.exists) {
-        const videoData = videoDoc.data();
-        
+      if (!videoData) {
+        const docRef = db.collection('videos').doc(id);
+        const videoDoc = await docRef.get();
+        if (videoDoc.exists) {
+          videoData = videoDoc.data();
+          memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
+        }
+      }
+
+      if (videoData) {
         const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
         const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         

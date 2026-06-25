@@ -5,6 +5,10 @@ let cachedGlobalSettings = null;
 let cachedSettingsTimestamp = 0;
 const SETTINGS_CACHE_TTL = 10 * 60 * 1000; // 10 minutes
 
+// In-memory cache for user/guest limit checking to save Firestore reads
+const limitsCache = new Map();
+const LIMITS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes TTL
+
 async function getGlobalSettings() {
   const now = Date.now();
   if (cachedGlobalSettings && (now - cachedSettingsTimestamp < SETTINGS_CACHE_TTL)) {
@@ -66,31 +70,41 @@ async function checkLimit(user, videoId, ipAddress = null) {
       }
 
       const guestRef = db.collection('guest_limits').doc(ipHash);
-      const guestSnap = await guestRef.get();
-
       const now = new Date();
+      const nowTime = now.getTime();
+      const cacheKey = `guest_${ipHash}`;
+      const cached = limitsCache.get(cacheKey);
+
       let limitUsage = { count: 0, lastReset: now.toISOString(), watchedVideoIds: [] };
 
-      if (guestSnap.exists) {
-        const guestData = guestSnap.data();
-        limitUsage = guestData.limitUsage || limitUsage;
-        if (!limitUsage.watchedVideoIds) {
-          limitUsage.watchedVideoIds = [];
-        }
-
-        // Check reset duration
-        const lastResetDate = new Date(limitUsage.lastReset);
-        const diffTime = Math.abs(now - lastResetDate);
-        const diffDays = diffTime / (1000 * 60 * 60 * 24);
-
-        if (diffDays >= (globalSettings.limitResetDays || 1)) {
-          limitUsage = {
-            count: 0,
-            lastReset: now.toISOString(),
-            watchedVideoIds: []
-          };
+      if (cached && (nowTime - cached.timestamp < LIMITS_CACHE_TTL)) {
+        limitUsage = cached.limitUsage;
+      } else {
+        const guestSnap = await guestRef.get();
+        if (guestSnap.exists) {
+          const guestData = guestSnap.data();
+          limitUsage = guestData.limitUsage || limitUsage;
+          if (!limitUsage.watchedVideoIds) {
+            limitUsage.watchedVideoIds = [];
+          }
         }
       }
+
+      // Check reset duration
+      const lastResetDate = new Date(limitUsage.lastReset);
+      const diffTime = Math.abs(now - lastResetDate);
+      const diffDays = diffTime / (1000 * 60 * 60 * 24);
+
+      if (diffDays >= (globalSettings.limitResetDays || 1)) {
+        limitUsage = {
+          count: 0,
+          lastReset: now.toISOString(),
+          watchedVideoIds: []
+        };
+      }
+
+      // Save/update cache
+      limitsCache.set(cacheKey, { limitUsage, timestamp: nowTime });
 
       // If already watched this video in this reset period, permit access
       if (limitUsage.watchedVideoIds.includes(videoId)) {
@@ -127,14 +141,26 @@ async function checkLimit(user, videoId, ipAddress = null) {
     }
 
     const userRef = db.collection('users').doc(user.uid);
-    const userSnap = await userRef.get();
-    if (!userSnap.exists) {
-      return { allowed: true };
-    }
-    const userData = userSnap.data();
-
     const now = new Date();
-    let limitUsage = userData.limitUsage || { count: 0, lastReset: now.toISOString(), watchedVideoIds: [] };
+    const nowTime = now.getTime();
+    const cacheKey = `user_${user.uid}`;
+    const cached = limitsCache.get(cacheKey);
+
+    let limitUsage;
+
+    if (cached && (nowTime - cached.timestamp < LIMITS_CACHE_TTL)) {
+      limitUsage = cached.limitUsage;
+    } else {
+      const userSnap = await userRef.get();
+      if (!userSnap.exists) {
+        return { allowed: true };
+      }
+      const userData = userSnap.data();
+      limitUsage = userData.limitUsage || { count: 0, lastReset: now.toISOString(), watchedVideoIds: [] };
+      if (!limitUsage.watchedVideoIds) {
+        limitUsage.watchedVideoIds = [];
+      }
+    }
 
     // Check reset duration
     const lastResetDate = new Date(limitUsage.lastReset);
@@ -149,9 +175,8 @@ async function checkLimit(user, videoId, ipAddress = null) {
       };
     }
 
-    if (!limitUsage.watchedVideoIds) {
-      limitUsage.watchedVideoIds = [];
-    }
+    // Save/update cache
+    limitsCache.set(cacheKey, { limitUsage, timestamp: nowTime });
 
     // If already watched this video in this reset period, permit access
     if (limitUsage.watchedVideoIds.includes(videoId)) {
@@ -197,6 +222,10 @@ async function incrementLimit(user, videoId, ipAddress = null) {
         limitUsage.count += 1;
         limitUsage.watchedVideoIds.push(videoId);
         await db.collection('guest_limits').doc(ipHash).set({ limitUsage }, { merge: true });
+        
+        // Update cache immediately to prevent stale check
+        limitsCache.set(`guest_${ipHash}`, { limitUsage, timestamp: Date.now() });
+        
         console.log(`[Limits] Incremented guest limit for IP hash ${ipHash} to ${limitUsage.count}`);
       }
     } catch (error) {
@@ -214,6 +243,9 @@ async function incrementLimit(user, videoId, ipAddress = null) {
       limitUsage.count += 1;
       limitUsage.watchedVideoIds.push(videoId);
       await db.collection('users').doc(user.uid).update({ limitUsage });
+      
+      // Update cache immediately to prevent stale check
+      limitsCache.set(`user_${user.uid}`, { limitUsage, timestamp: Date.now() });
     }
   } catch (error) {
     console.error('[Limits Utility] incrementLimit error:', error.message);
