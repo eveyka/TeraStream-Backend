@@ -1,10 +1,6 @@
 const fs = require('fs');
 const path = require('path');
 
-function getRandomViews() {
-  return Math.floor(Math.random() * 1501) + 500; // Random number between 500 and 2000
-}
-
 // ─── 1. Reset local JSON ────────────────────────────────────────────────────
 const DB_PATH = path.join(__dirname, 'data', 'videos.json');
 try {
@@ -13,15 +9,14 @@ try {
     const videos = JSON.parse(raw);
 
     const updatedVideos = videos.map((video) => {
-      const newViews = getRandomViews();
-      console.log(`📹 "${video.title}" → ${video.viewsCount} → ${newViews}`);
-      return { ...video, viewsCount: newViews };
+      console.log(`📹 "${video.title}" → ${video.viewsCount} → 0`);
+      return { ...video, viewsCount: 0 };
     });
 
     fs.writeFileSync(DB_PATH, JSON.stringify(updatedVideos, null, 2), 'utf-8');
-    console.log(`\n✅ Local JSON updated: ${updatedVideos.length} videos views set randomly between 500-2000.\n`);
+    console.log(`\n✅ Local JSON updated: ${updatedVideos.length} videos views reset to 0.\n`);
   } else {
-    console.log('ℹ️ data/videos.json not found, skipping local json views random set.');
+    console.log('ℹ️ data/videos.json not found, skipping local json views reset.');
   }
 } catch (err) {
   console.error('❌ Local JSON error:', err.message);
@@ -32,13 +27,13 @@ let admin;
 try {
   admin = require('firebase-admin');
 } catch (e) {
-  console.log('⚠️ firebase-admin not found, skipping Firestore update.');
+  console.log('⚠️ firebase-admin not found, skipping Firestore reset.');
   process.exit(0);
 }
 
 require('dotenv').config();
 
-async function updateFirestore() {
+async function resetFirestore() {
   if (!admin.apps.length) {
     const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     if (serviceAccountPath && fs.existsSync(serviceAccountPath)) {
@@ -74,9 +69,8 @@ async function updateFirestore() {
   for (const doc of snapshot.docs) {
     const title = doc.data().title || 'Untitled';
     const oldViews = doc.data().viewsCount || 0;
-    const newViews = getRandomViews();
-    console.log(`🔥 Firestore: "${title}" → ${oldViews} → ${newViews}`);
-    batch.update(doc.ref, { viewsCount: newViews });
+    console.log(`🔥 Firestore: "${title}" → ${oldViews} → 0`);
+    batch.update(doc.ref, { viewsCount: 0 });
     count++;
     
     // Split into batches of 400 to avoid Firestore limits (max 500)
@@ -91,10 +85,10 @@ async function updateFirestore() {
     await batch.commit();
   }
   
-  console.log(`\n✅ Firestore updated: ${count} videos views set randomly between 500-2000!`);
+  console.log(`\n✅ Firestore updated: ${count} videos views reset to 0!`);
 }
 
-updateFirestore().catch(err => {
-  console.error('❌ Firestore update error:', err.message);
+resetFirestore().catch(err => {
+  console.error('❌ Firestore reset error:', err.message);
   process.exit(1);
 });
