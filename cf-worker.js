@@ -16,7 +16,7 @@
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 1 * 1024 * 1024;      // 1 MB — optimized first chunk for faster initial playback start
-const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
+const MIN_TURBO_BYTES   = 0; // Enable turbo mode streamPipeline for all file sizes
 const CACHE_TTL         = 10800;                 // 3 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
@@ -1017,37 +1017,32 @@ export default {
           return new Response(response.body, { status: response.status, headers: rh });
         }
 
+        // Parse range bytes
+        const m          = clientRange.match(/bytes=(\d+)-(\d*)/);
+        const seekStart  = m ? parseInt(m[1]) : 0;
+        const seekEnd    = m && m[2] ? parseInt(m[2]) : null;
+
         // Check cache first for pre-resolved redirect URL to bypass redirect latency
         let metadata = await getMetadataFromCacheOnly(dlink);
         let finalUrl;
         let totalSize = 0;
-        let sr;
 
         if (metadata) {
           finalUrl = metadata.finalUrl;
           totalSize = metadata.totalSize;
-
-          // Cache HIT: direct pass-through using pre-resolved URL (avoids redirect latency)
-          teraH.set("Range", clientRange);
-          sr = await fetch(finalUrl, { headers: teraH });
         } else {
           // Cache MISS: Fetch from dlink directly (one request!), follow redirects
           console.log("[Metadata Cache] Cache MISS on range request. Resolving on-the-fly...");
-          teraH.set("Range", clientRange);
+          teraH.set("Range", "bytes=0-0"); // Tiny range probe to resolve finalUrl + totalSize
           const resolveRes = await resolveUrl(dlink, teraH);
-          sr = resolveRes.response;
+          const sr = resolveRes.response;
           finalUrl = resolveRes.finalUrl;
           
-          if (sr && sr.status < 400 && isResponseVideo(sr)) {
-            // Get total size from content-range or content-length
+          if (sr && sr.status < 400) {
             const cr = sr.headers.get("content-range");
             if (cr) {
               const tm = cr.match(/\/(\d+)$/);
               if (tm) totalSize = parseInt(tm[1]);
-            }
-            if (!totalSize) {
-              const cl = sr.headers.get("content-length");
-              if (cl) totalSize = parseInt(cl);
             }
             
             if (finalUrl && totalSize > 0) {
@@ -1056,56 +1051,37 @@ export default {
           }
         }
 
-        let srFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
-        if (srFailed && rawUrl) {
-          console.warn(`[Worker] Range request failed. Retrying with fresh link...`);
-          try {
-            const fresh = await forceResolveRawUrl();
-            dlink = fresh.dlink;
-            ndus = fresh.ndus;
-            teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
-            teraH.set("Referer", getRefererForUrl(dlink));
-            teraH.set("Range", clientRange);
-            
-            // Re-fetch using fresh dlink
-            const retryRes = await resolveUrl(dlink, teraH);
-            sr = retryRes.response;
-            finalUrl = retryRes.finalUrl;
-
-            // Cache retry metadata if successful
-            if (sr && sr.status < 400 && isResponseVideo(sr)) {
-              let retryTotalSize = 0;
-              const cr = sr.headers.get("content-range");
-              if (cr) {
-                const tm = cr.match(/\/(\d+)$/);
-                if (tm) retryTotalSize = parseInt(tm[1]);
-              }
-              if (!retryTotalSize) {
-                const cl = sr.headers.get("content-length");
-                if (cl) retryTotalSize = parseInt(cl);
-              }
-              if (finalUrl && retryTotalSize > 0) {
-                ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, retryTotalSize));
-              }
-            }
-          } catch (retryErr) {
-            console.error("[Worker] Fallback retry failed:", retryErr.message);
+        // Active range streaming using progressive pre-fetching pipeline
+        const endPos = seekEnd !== null ? seekEnd : totalSize - 1;
+        
+        if (!finalUrl || totalSize <= 0) {
+          // Fallback to direct pass-through if resolution failed
+          teraH.set("Range", clientRange);
+          const resolveRes = await resolveUrl(dlink, teraH);
+          const sr = resolveRes.response;
+          if (!sr || sr.status >= 400) {
+            return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+              status: 503,
+              headers: corsHeaders({ "Content-Type": "application/json" })
+            });
           }
+          const srh = new Headers(sr.headers);
+          Object.entries(corsHeaders({ "X-Final-URL": resolveRes.finalUrl })).forEach(([k, v]) => srh.set(k, v));
+          srh.delete("content-disposition");
+          return new Response(sr.body, { status: sr.status, headers: srh });
         }
 
-        let finalSrFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
-        if (finalSrFailed) {
-          return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
-            status: 503,
-            headers: corsHeaders({ "Content-Type": "application/json" })
-          });
-        }
+        const stream = await streamPipeline(finalUrl, teraH, seekStart, endPos);
 
-        const srh = new Headers(sr.headers);
-        Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
+        const srh = new Headers();
+        Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "enabled" })).forEach(([k, v]) => srh.set(k, v));
+        srh.set("content-type", "video/mp4");
+        srh.set("accept-ranges", "bytes");
+        srh.set("content-range", `bytes ${seekStart}-${endPos}/${totalSize}`);
+        srh.set("content-length", String(endPos - seekStart + 1));
         srh.delete("content-disposition");
-        if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
-        return new Response(sr.body, { status: sr.status, headers: srh });
+
+        return new Response(stream, { status: 206, headers: srh });
       }
 
       // ── PATH B: Initial load (no Range) ───────────────────────────────────────
