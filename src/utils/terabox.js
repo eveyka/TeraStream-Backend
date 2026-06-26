@@ -742,34 +742,6 @@ async function verifyTeraBoxCookie(ndus) {
   throw new Error(`Cookie verification failed: ${lastError ? lastError.message : 'All test links failed'}`);
 }
 
-/**
- * Transfers a shared file to the active cookie's drive via Cloudflare Worker.
- */
-async function transferShareFileViaProxy(shareid, fromUk, fid, ndus, workerUrl) {
-  if (!workerUrl) {
-    throw new Error("Proxy URL not configured for file transfer");
-  }
-  const url = `${workerUrl.replace(/\/$/, '')}?mode=transfer&shareid=${shareid}&from=${fromUk}&fid=${fid}`;
-  
-  console.log(`[Terabox Util] Triggering remote file transfer via worker proxy: ${workerUrl}`);
-  const res = await axios.get(url, {
-    timeout: 30000, // 30s to allow page load + transfer traversal
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      "X-Signature": SECRET,
-      "X-Terabox-Cookie": ndus || ""
-    }
-  });
-
-  const data = res.data;
-  if (!data) throw new Error("Worker transfer response is empty");
-  if (data.error || (data.errno !== undefined && data.errno !== 0)) {
-    throw new Error(data.errmsg || `TeraBox transfer failed (errno: ${data.errno})`);
-  }
-  console.log(`[Terabox Util] Remote file transfer successfully completed:`, JSON.stringify(data));
-  return data;
-}
-
 module.exports = {
   extractShortUrl,
   extractFullToken,
@@ -784,6 +756,5 @@ module.exports = {
   decryptStreamToken,
   buildProxyStreamUrl,
   buildThumbnailUrl,
-  verifyTeraBoxCookie,
-  transferShareFileViaProxy
+  verifyTeraBoxCookie
 };

@@ -532,10 +532,10 @@ export default {
 
     const reqUrl    = new URL(request.url);
     const mode      = reqUrl.searchParams.get("mode");
-    const secretKey = env.STREAM_SECRET_KEY || "JupiterBaniaSecure472Key";
+    const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
 
     // Verify signature for un-tokenized admin/backend endpoints
-    if (mode === "test_html" || mode === "resolve_download" || mode === "resolve" || mode === "transfer") {
+    if (mode === "test_html" || mode === "resolve_download" || mode === "resolve") {
       const signature = request.headers.get("X-Signature") || reqUrl.searchParams.get("secret");
       if (signature !== secretKey) {
         return new Response(
@@ -653,82 +653,6 @@ export default {
           headers: corsHeaders({ "Content-Type": "application/json" })
         });
       } catch (err) {
-        return new Response(JSON.stringify({ error: true, errmsg: err.message }), {
-          status: 500,
-          headers: corsHeaders({ "Content-Type": "application/json" })
-        });
-      }
-    }
-
-    // ── MODE: transfer — copy a shared file to the active cookie's drive ────────
-    if (mode === "transfer") {
-      const shareid = reqUrl.searchParams.get("shareid");
-      const fromUk = reqUrl.searchParams.get("from");
-      const fid = reqUrl.searchParams.get("fid");
-      const ndus = request.headers.get("X-Terabox-Cookie") || reqUrl.searchParams.get("ndus") || reqUrl.searchParams.get("cookie") || "";
-
-      if (!shareid || !fromUk || !fid) {
-        return new Response(JSON.stringify({ error: true, errmsg: "Missing shareid, from, or fid parameters" }), {
-          status: 400,
-          headers: corsHeaders({ "Content-Type": "application/json" })
-        });
-      }
-
-      if (!ndus) {
-        return new Response(JSON.stringify({ error: true, errmsg: "Missing ndus session cookie" }), {
-          status: 400,
-          headers: corsHeaders({ "Content-Type": "application/json" })
-        });
-      }
-
-      try {
-        const cookieStr = `ndus=${ndus}; lang=en;`;
-        const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-        
-        // 1. Fetch main page to get bdstoken
-        console.log("[Worker Transfer] Fetching main page for bdstoken...");
-        const mainRes = await fetch("https://www.terabox.com/main", {
-          headers: {
-            "User-Agent": UA,
-            "Cookie": cookieStr
-          }
-        });
-        const html = await mainRes.text();
-        const bdstokenMatch = html.match(/\"bdstoken\"\:\"([a-zA-Z0-9]+)\"/i) || html.match(/bdstoken\s*=\s*['"]([a-zA-Z0-9]+)['"]/i);
-        const bdstoken = bdstokenMatch ? bdstokenMatch[1] : "";
-        console.log("[Worker Transfer] Found bdstoken:", bdstoken || "None");
-
-        // 2. Call share/transfer POST endpoint
-        const transferUrl = `https://www.1024tera.com/share/transfer?app_id=250528&web=1&channel=dubox&clienttype=0&bdstoken=${bdstoken}`;
-        const params = new URLSearchParams();
-        params.append("shareid", shareid);
-        params.append("from", fromUk);
-        params.append("to", "/");
-        params.append("ondup", "newcopy");
-        params.append("async", "1");
-        params.append("fsidlist", `[${fid}]`);
-
-        console.log("[Worker Transfer] Sending POST to transfer API...");
-        const response = await fetch(transferUrl, {
-          method: "POST",
-          headers: {
-            "Cookie": cookieStr,
-            "User-Agent": UA,
-            "Referer": `https://www.1024tera.com/sharing/link?surl=${shareid}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "X-Requested-With": "com.dubox.drive"
-          },
-          body: params.toString()
-        });
-
-        const data = await response.json().catch(() => ({}));
-        console.log("[Worker Transfer] Response:", JSON.stringify(data));
-        return new Response(JSON.stringify(data), {
-          status: 200,
-          headers: corsHeaders({ "Content-Type": "application/json" })
-        });
-      } catch (err) {
-        console.error("[Worker Transfer] Error:", err.message);
         return new Response(JSON.stringify({ error: true, errmsg: err.message }), {
           status: 500,
           headers: corsHeaders({ "Content-Type": "application/json" })
