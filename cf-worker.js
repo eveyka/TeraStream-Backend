@@ -15,7 +15,8 @@
 
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
-const FIRST_CHUNK_BYTES = 1 * 1024 * 1024;      // 1 MB — optimized first chunk for faster initial playback start
+const MAX_CHUNK_SIZE    = 8 * 1024 * 1024;       // 8 MB progressive chunks (prevents TeraBox throttling)
+const FIRST_CHUNK_BYTES = 8 * 1024 * 1024;      // 8 MB — optimized first chunk for faster initial playback start
 const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 10800;                 // 3 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
@@ -997,17 +998,33 @@ export default {
         let totalSize = 0;
         let sr;
 
+        const isDownload = reqUrl.searchParams.get("download") === "true";
+        let seekEnd = seekEndRaw;
+        if (!isDownload) {
+          if (metadata && metadata.totalSize > 0) {
+            totalSize = metadata.totalSize;
+            if (seekEnd === null || (seekEnd - seekStart + 1) > MAX_CHUNK_SIZE) {
+              seekEnd = Math.min(totalSize - 1, seekStart + MAX_CHUNK_SIZE - 1);
+            }
+          } else {
+            if (seekEnd === null || (seekEnd - seekStart + 1) > MAX_CHUNK_SIZE) {
+              seekEnd = seekStart + MAX_CHUNK_SIZE - 1;
+            }
+          }
+        }
+        const activeRange = seekEnd !== null ? `bytes=${seekStart}-${seekEnd}` : clientRange;
+
         if (metadata) {
           finalUrl = metadata.finalUrl;
           totalSize = metadata.totalSize;
 
           // Cache HIT: direct pass-through using pre-resolved URL (avoids redirect latency)
-          teraH.set("Range", clientRange);
+          teraH.set("Range", activeRange);
           sr = await fetch(finalUrl, { headers: teraH });
         } else {
           // Cache MISS: Fetch from dlink directly (one request!), follow redirects
           console.log("[Metadata Cache] Cache MISS on range request. Resolving on-the-fly...");
-          teraH.set("Range", clientRange);
+          teraH.set("Range", activeRange);
           const resolveRes = await resolveUrl(dlink, teraH);
           sr = resolveRes.response;
           finalUrl = resolveRes.finalUrl;
@@ -1039,7 +1056,22 @@ export default {
             ndus = fresh.ndus;
             teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
             teraH.set("Referer", getRefererForUrl(dlink));
-            teraH.set("Range", clientRange);
+            
+            let retryTotalSize = totalSize;
+            let retrySeekEnd = seekEndRaw;
+            if (!isDownload) {
+              if (retryTotalSize > 0) {
+                if (retrySeekEnd === null || (retrySeekEnd - seekStart + 1) > MAX_CHUNK_SIZE) {
+                  retrySeekEnd = Math.min(retryTotalSize - 1, seekStart + MAX_CHUNK_SIZE - 1);
+                }
+              } else {
+                if (retrySeekEnd === null || (retrySeekEnd - seekStart + 1) > MAX_CHUNK_SIZE) {
+                  retrySeekEnd = seekStart + MAX_CHUNK_SIZE - 1;
+                }
+              }
+            }
+            const retryRange = retrySeekEnd !== null ? `bytes=${seekStart}-${retrySeekEnd}` : clientRange;
+            teraH.set("Range", retryRange);
             
             // Re-fetch using fresh dlink
             const retryRes = await resolveUrl(dlink, teraH);
@@ -1048,18 +1080,18 @@ export default {
 
             // Cache retry metadata if successful
             if (sr && sr.status < 400 && isResponseVideo(sr)) {
-              let retryTotalSize = 0;
+              let retryTotalSizeVal = 0;
               const cr = sr.headers.get("content-range");
               if (cr) {
                 const tm = cr.match(/\/(\d+)$/);
-                if (tm) retryTotalSize = parseInt(tm[1]);
+                if (tm) retryTotalSizeVal = parseInt(tm[1]);
               }
-              if (!retryTotalSize) {
+              if (!retryTotalSizeVal) {
                 const cl = sr.headers.get("content-length");
-                if (cl) retryTotalSize = parseInt(cl);
+                if (cl) retryTotalSizeVal = parseInt(cl);
               }
-              if (finalUrl && retryTotalSize > 0) {
-                ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, retryTotalSize));
+              if (finalUrl && retryTotalSizeVal > 0) {
+                ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, retryTotalSizeVal));
               }
             }
           } catch (retryErr) {
@@ -1084,8 +1116,11 @@ export default {
 
       // ── PATH B: Initial load (no Range) ───────────────────────────────────────
       // Step 1: Resolve redirects + get first chunk + total size — all in one request!
+      const isDownload = reqUrl.searchParams.get("download") === "true";
       const initH = new Headers(teraH);
-      initH.set("Range", `bytes=0-${FIRST_CHUNK_BYTES - 1}`);
+      if (!isDownload) {
+        initH.set("Range", `bytes=0-${FIRST_CHUNK_BYTES - 1}`);
+      }
       let { response: initRes, finalUrl } = await resolveUrl(dlink, initH);
 
       // Check if expired / forbidden / JSON error / wrong content-type (HTML error page)
@@ -1142,21 +1177,29 @@ export default {
       }
 
       const rh = new Headers();
-      Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": totalSize >= MIN_TURBO_BYTES ? "enabled" : "disabled" }))
+      Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": (totalSize >= MIN_TURBO_BYTES && !isDownload) ? "enabled" : "disabled" }))
         .forEach(([k, v]) => rh.set(k, v));
-      rh.set("content-type",  "video/mp4");
+      rh.set("content-type",  isDownload ? "application/octet-stream" : "video/mp4");
       rh.set("accept-ranges", "bytes");
-      rh.delete("content-disposition");
+      if (isDownload) {
+        const fileName = reqUrl.searchParams.get("file_name") || "video.mp4";
+        rh.set("content-disposition", `attachment; filename="${encodeURIComponent(fileName)}"`);
+      } else {
+        rh.delete("content-disposition");
+      }
 
-      if (totalSize >= MIN_TURBO_BYTES) {
+      if (totalSize >= MIN_TURBO_BYTES && !isDownload) {
         // Start streaming initRes (chunk 0) now, kick off pre-fetching for subsequent chunks progressively
         const stream = await streamPipeline(finalUrl, teraH, 0, totalSize - 1, Promise.resolve(initRes));
         rh.set("content-length", String(totalSize));
         return new Response(stream, { status: 200, headers: rh });
 
       } else {
-        // Small file: direct stream from initRes (no turbo needed)
-        if (totalSize) rh.set("content-length", String(totalSize));
+        // Small file or download: direct stream from initRes (no turbo needed)
+        const actualLength = initRes.headers.get("content-length");
+        const actualRange = initRes.headers.get("content-range");
+        if (actualLength) rh.set("content-length", actualLength);
+        if (actualRange && !isDownload) rh.set("content-range", actualRange);
         return new Response(initRes.body, { status: initRes.status, headers: rh });
       }
 

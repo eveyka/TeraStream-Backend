@@ -495,8 +495,45 @@ router.get('/stream', async (req, res) => {
   if (ndus) {
     headers['Cookie'] = `ndus=${ndus}; lang=en;`;
   }
+  const isDownload = req.query.download === 'true';
+  const MAX_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB progressive chunks (prevents TeraBox throttling)
+  let cappedRange = null;
+
   if (clientRange) {
-    headers['Range'] = clientRange;
+    if (isDownload) {
+      cappedRange = clientRange;
+    } else {
+      const m = clientRange.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        const seekStart = parseInt(m[1]);
+        const seekEndRaw = m[2] ? parseInt(m[2]) : null;
+
+        // Pass-through metadata probe requests (< 64KB) uncapped
+        const isProbe = seekEndRaw !== null && (seekEndRaw - seekStart) < 65536;
+        if (isProbe) {
+          cappedRange = clientRange;
+        } else {
+          let seekEnd = seekEndRaw;
+          if (seekEnd === null || (seekEnd - seekStart + 1) > MAX_CHUNK_SIZE) {
+            seekEnd = seekStart + MAX_CHUNK_SIZE - 1;
+          }
+          cappedRange = `bytes=${seekStart}-${seekEnd}`;
+        }
+      } else {
+        cappedRange = clientRange;
+      }
+    }
+  } else {
+    if (isDownload) {
+      cappedRange = null;
+    } else {
+      // Start fast progressive streaming with the first 8 MB chunk
+      cappedRange = `bytes=0-${MAX_CHUNK_SIZE - 1}`;
+    }
+  }
+
+  if (cappedRange) {
+    headers['Range'] = cappedRange;
   }
 
   try {
