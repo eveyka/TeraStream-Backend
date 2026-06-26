@@ -37,17 +37,6 @@ app.use(cors({
   exposedHeaders: ['Content-Range', 'Range', 'range', 'Accept-Ranges', 'Content-Length']
 }));
 
-// Global Cache-Control Middleware to prevent browser and CDN caching of private JSON API responses
-app.use((req, res, next) => {
-  // If it's a GET request to an API endpoint (excluding streaming routes which set their own cache policies)
-  if (req.method === 'GET' && req.path.startsWith('/api/') && !req.path.includes('/stream') && !req.path.includes('/hls')) {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-  }
-  next();
-});
-
 // HELMET SECURITY
 // Custom configuration to allow media playback and remote image thumbnails
 app.use(helmet({

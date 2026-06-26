@@ -1,28 +1,6 @@
 const axios = require('axios');
 const crypto = require('crypto');
-const https = require('https');
-const http = require('http');
 const { selectWorkerUrl, recordWorkerFailure, recordWorkerSuccess, getWorkerPool } = require('./workerPool');
-
-// Configure global Axios Keep-Alive agents for faster outbound API calls
-const keepAliveHttpsAgent = new https.Agent({
-  keepAlive: true,
-  maxSockets: 100,
-  maxFreeSockets: 10,
-  timeout: 60000,
-  keepAliveMsecs: 5000
-});
-
-const keepAliveHttpAgent = new http.Agent({
-  keepAlive: true,
-  maxSockets: 100,
-  maxFreeSockets: 10,
-  timeout: 60000,
-  keepAliveMsecs: 5000
-});
-
-axios.defaults.httpsAgent = keepAliveHttpsAgent;
-axios.defaults.httpAgent = keepAliveHttpAgent;
 
 const SECRET = process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!';
 const ENCRYPTION_KEY = crypto.createHash('sha256').update(SECRET).digest(); // Exactly 32 bytes key

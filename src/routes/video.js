@@ -9,7 +9,6 @@ const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hl
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { incrementStat } = require('../utils/stats');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
@@ -31,71 +30,8 @@ const httpAgent = new http.Agent({
   keepAliveMsecs: 5000
 });
 
-// Configure global Axios Keep-Alive defaults
-axios.defaults.httpsAgent = httpsAgent;
-axios.defaults.httpAgent = httpAgent;
-
-/**
- * Resolves the final direct CDN URL by calling the Cloudflare Worker in geturl mode.
- */
-async function resolveDirectCdnUrl(dlink, ndus, workerUrl) {
-  if (!dlink || !workerUrl) return '';
-  try {
-    const tokenPayload = JSON.stringify({ dlink, ndus });
-    const token = encryptStreamToken(tokenPayload);
-    const geturlUrl = `${workerUrl.replace(/\/$/, '')}?mode=geturl&token=${encodeURIComponent(token)}`;
-    
-    // Call the worker with a 8s timeout
-    const res = await axios.get(geturlUrl, {
-      timeout: 8000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'X-Signature': process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!'
-      }
-    });
-    
-    if (res.data && !res.data.error && res.data.finalUrl) {
-      console.log(`[DirectCDN] Successfully resolved direct CDN URL via worker.`);
-      return res.data.finalUrl;
-    }
-  } catch (err) {
-    console.warn(`[DirectCDN] Failed to resolve final CDN URL:`, err.message);
-  }
-  return '';
-}
-
 // Default system cookie — no hardcoded fallback
 const DEFAULT_NDUS = '';
-
-// In-memory cache to save Firestore reads on expensive compilation queries
-const memoryCache = {
-  trending: {
-    data: null,
-    timestamp: 0,
-    ttl: 30 * 60 * 1000 // Increased to 30 minutes TTL
-  },
-  forYou: {
-    data: null,
-    timestamp: 0,
-    ttl: 15 * 60 * 1000 // Increased to 15 minutes TTL
-  },
-  searchBase: {
-    data: null,
-    timestamp: 0,
-    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
-  },
-  latestBase: {
-    data: null, // holds { list, nextLastKey }
-    timestamp: 0,
-    ttl: 10 * 60 * 1000 // Increased to 10 minutes TTL
-  },
-  popularBase: {
-    data: null, // holds { list, nextLastKey }
-    timestamp: 0,
-    ttl: 60 * 60 * 1000 // Increased to 60 minutes TTL
-  },
-  details: new Map() // In-memory cache for video document details
-};
 
 /**
  * Helper to compute unique ID for a video shortUrl or fs_id
@@ -327,19 +263,6 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
-    // Blockingly resolve direct CDN URL to ensure the client gets maximum speed playback immediately
-    let directCdnUrl = '';
-    if (parsedData.dlink) {
-      console.log(`[Parse API] ⚡ Blockingly resolving direct CDN URL for video ${videoId}...`);
-      directCdnUrl = await resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl);
-      if (directCdnUrl) {
-        await db.collection('videos').doc(videoId).set({
-          directCdnUrl: directCdnUrl,
-          directCdnUrlCachedAt: new Date()
-        }, { merge: true }).catch(e => console.error('[Parse API] Failed to save direct CDN URL:', e.message));
-      }
-    }
-
     // Upload thumbnail immediately to Cloudflare R2
     const r2Key = `thumbnails/${videoId}.jpg`;
     let finalThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
@@ -374,17 +297,10 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: finalThumbnailUrl,
-        // streamUrl = worker proxy (global, always works)
-        // directCdnUrl = fast-path RAW CDN (may be region-locked, frontend tries first)
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
-        directCdnUrl: directCdnUrl,
-        activeCookie: activeCookie,
-        sign: parsedData.sign || "",
-        shareid: parsedData.shareid || "",
-        uk: parsedData.uk || "",
-        timestamp: parsedData.timestamp || ""
+        activeCookie: activeCookie
       }
     });
   } catch (error) {
@@ -463,18 +379,12 @@ router.get('/thumbnail/:id', checkAuth(false), async (req, res) => {
 
     // 2. If it does not exist in R2, fetch the raw metadata to resolve from TeraBox
     const docRef = db.collection('videos').doc(id);
-    let videoData = null;
-    const cachedEntry = memoryCache.details.get(id);
-    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
-      videoData = cachedEntry.data;
-    } else {
-      const doc = await docRef.get();
-      if (!doc.exists) {
-        return res.status(404).send('Video not found');
-      }
-      videoData = doc.data();
-      memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).send('Video not found');
     }
+
+    const videoData = doc.data();
 
     if (videoData.rawUrl || videoData.shortUrl) {
       console.log(`[Thumbnail API] Video ${id} not found in R2. Resolving from TeraBox on-the-fly...`);
@@ -549,21 +459,14 @@ router.get('/stream', async (req, res) => {
   // Retrieve rawUrl from Firestore if missing but videoId is available
   if (!rawUrl && videoId) {
     try {
-      const cachedEntry = memoryCache.details.get(videoId);
-      if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
-        rawUrl = cachedEntry.data.rawUrl || cachedEntry.data.shortUrl || null;
-        console.log(`[Video Proxy] Loaded rawUrl from memoryCache for videoId ${videoId}: ${rawUrl}`);
-      } else {
-        const doc = await db.collection('videos').doc(videoId).get();
-        if (doc.exists) {
-          const data = doc.data();
-          rawUrl = data.rawUrl || data.shortUrl || null;
-          memoryCache.details.set(videoId, { data, timestamp: Date.now() });
-          console.log(`[Video Proxy] Pre-loaded rawUrl from Firestore and cached: ${rawUrl}`);
-        }
+      const doc = await db.collection('videos').doc(videoId).get();
+      if (doc.exists) {
+        const data = doc.data();
+        rawUrl = data.rawUrl || data.shortUrl || null;
+        console.log(`[Video Proxy] Pre-loaded rawUrl from Firestore videos collection: ${rawUrl}`);
       }
     } catch (dbErr) {
-      console.error(`[Video Proxy] Failed to fetch rawUrl for videoId ${videoId}:`, dbErr.message);
+      console.error(`[Video Proxy] Failed to fetch rawUrl from DB for videoId ${videoId}:`, dbErr.message);
     }
   }
 
@@ -862,22 +765,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
 
   try {
     const videoRef = db.collection('videos').doc(videoId);
-    
-    // Use in-memory cache first to avoid Firestore read if video is already known
-    const cachedVideoEntry = memoryCache.details.get(videoId);
-    let videoDoc = null;
-    let videoDocExists = false;
-    let videoData = cachedVideoEntry?.data || null;
-    
-    if (!videoData) {
-      videoDoc = await videoRef.get();
-      videoDocExists = videoDoc.exists;
-      if (videoDocExists) {
-        videoData = videoDoc.data();
-      }
-    } else {
-      videoDocExists = true;
-    }
+    const videoDoc = await videoRef.get();
     
     const host = req.get('host');
     const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
@@ -886,7 +774,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
     let earnedCoin = false;
     let newCoinCount = null;
 
-    if (!videoDocExists) {
+    if (!videoDoc.exists) {
       // Create and save the video document in Firestore upon its very first play
       if (!rawUrl || !title) {
         return res.status(400).json({ 
@@ -904,23 +792,12 @@ router.post('/play', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: 0,
+        viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 0,
         likesCount: 0,
         isFeatured: false,
         isNew: false,
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null,
-        
-        // Cache fields for details acceleration
-        dlink: req.body.dlink || "",
-        dlinkNdus: req.body.activeCookie || req.body.ndus || "",
-        dlinkCachedAt: req.body.dlink ? new Date() : null,
-        directCdnUrl: req.body.directCdnUrl || "",
-        directCdnUrlCachedAt: req.body.directCdnUrl ? new Date() : null,
-        sign: req.body.sign || "",
-        shareid: req.body.shareid || "",
-        uk: req.body.uk || "",
-        timestamp: req.body.timestamp || ""
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
@@ -939,27 +816,13 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }
     } else {
       // Increment views count in video doc
+      const videoData = videoDoc.data();
       const currentViews = videoData.viewsCount || 0;
       const updates = { viewsCount: currentViews + 1 };
       
       if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
         updates.thumbnail = thumbnail;
       }
-
-      // Sync fresh streaming caches if client provides them
-      if (req.body.dlink) {
-        updates.dlink = req.body.dlink;
-        updates.dlinkNdus = req.body.activeCookie || req.body.ndus || "";
-        updates.dlinkCachedAt = new Date();
-      }
-      if (req.body.directCdnUrl) {
-        updates.directCdnUrl = req.body.directCdnUrl;
-        updates.directCdnUrlCachedAt = new Date();
-      }
-      if (req.body.sign) updates.sign = req.body.sign;
-      if (req.body.shareid) updates.shareid = req.body.shareid;
-      if (req.body.uk) updates.uk = req.body.uk;
-      if (req.body.timestamp) updates.timestamp = req.body.timestamp;
 
       // Check if it's eligible for a coin reward
       if (videoData.isNew === true) {
@@ -982,20 +845,14 @@ router.post('/play', checkAuth(false), async (req, res) => {
         }
       }
       await videoRef.update(updates);
-      // Evict details cache to keep Firestore in sync with cache
-      memoryCache.details.delete(videoId);
     }
 
-    // If user is logged in (not guest), save/update history and stats in a single batch
+    // If user is logged in (not guest), save/update history
     if (req.user && req.user.uid !== 'guest') {
       const historyId = `${req.user.uid}_${videoId}`;
       const historyRef = db.collection('history').doc(historyId);
-      const userRef = db.collection('users').doc(req.user.uid);
       
-      // Fetch user doc once for both stats and limitUsage
-      const userDoc = await userRef.get();
-      
-      const historyWrite = historyRef.set({
+      await historyRef.set({
         id: historyId,
         uid: req.user.uid,
         videoId,
@@ -1005,28 +862,23 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }, { merge: true });
 
       // Update user statistics
-      let statsWrite = Promise.resolve();
+      const userRef = db.collection('users').doc(req.user.uid);
+      const userDoc = await userRef.get();
       if (userDoc.exists) {
-        const userData = userDoc.data();
-        const stats = userData.stats || { streamsCount: 0, downloadsCount: 0 };
+        const stats = userDoc.data().stats || { streamsCount: 0, downloadsCount: 0 };
         stats.streamsCount += 1;
-        statsWrite = userRef.update({ stats });
+        await userRef.update({ stats });
       }
-
-      await Promise.all([historyWrite, statsWrite]);
     }
 
     // Increment limit usage on successful stream track
     await incrementLimit(req.user, videoId, req.ip);
-    await incrementStat('totalStreams', 1);
 
-    // Fetch updated limitUsage for the response
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
-      // Re-read user to get updated limitUsage (after incrementLimit may have modified it)
-      const freshUserDoc = await db.collection('users').doc(req.user.uid).get();
-      if (freshUserDoc.exists) {
-        updatedLimitUsage = freshUserDoc.data().limitUsage || null;
+      const userDoc = await db.collection('users').doc(req.user.uid).get();
+      if (userDoc.exists) {
+        updatedLimitUsage = userDoc.data().limitUsage || null;
       }
     }
 
@@ -1082,21 +934,10 @@ router.post('/download', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: 0,
+        viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 1,
         likesCount: 0,
-        isFeatured: false,
-        
-        // Cache fields for details acceleration
-        dlink: req.body.dlink || "",
-        dlinkNdus: req.body.activeCookie || req.body.ndus || "",
-        dlinkCachedAt: req.body.dlink ? new Date() : null,
-        directCdnUrl: req.body.directCdnUrl || "",
-        directCdnUrlCachedAt: req.body.directCdnUrl ? new Date() : null,
-        sign: req.body.sign || "",
-        shareid: req.body.shareid || "",
-        uk: req.body.uk || "",
-        timestamp: req.body.timestamp || ""
+        isFeatured: false
       };
       await videoRef.set(videoData);
       console.log(`[Video Download] Registered video ${videoId} in Firestore on download.`);
@@ -1110,26 +951,8 @@ router.post('/download', checkAuth(false), async (req, res) => {
         updates.thumbnail = thumbnail;
         videoData.thumbnail = thumbnail;
       }
-
-      // Sync fresh streaming caches if client provides them
-      if (req.body.dlink) {
-        updates.dlink = req.body.dlink;
-        updates.dlinkNdus = req.body.activeCookie || req.body.ndus || "";
-        updates.dlinkCachedAt = new Date();
-      }
-      if (req.body.directCdnUrl) {
-        updates.directCdnUrl = req.body.directCdnUrl;
-        updates.directCdnUrlCachedAt = new Date();
-      }
-      if (req.body.sign) updates.sign = req.body.sign;
-      if (req.body.shareid) updates.shareid = req.body.shareid;
-      if (req.body.uk) updates.uk = req.body.uk;
-      if (req.body.timestamp) updates.timestamp = req.body.timestamp;
-
       await videoRef.update(updates);
       videoData.downloadsCount = currentDownloads + 1;
-      // Evict details cache to keep Firestore in sync with cache
-      memoryCache.details.delete(videoId);
     }
 
     // Track download record
@@ -1185,7 +1008,6 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
     // Increment limit usage on successful download request
     await incrementLimit(req.user, videoId, req.ip);
-    await incrementStat('totalDownloads', 1);
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
@@ -1307,18 +1129,10 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 
 
 // 5. GET /api/video/details
-// Fetch video info from the system and generate a streaming URL.
-// OPTIMIZED: Serves instantly from cached dlink. Background-refreshes and caches if stale.
+// Fetch video info from the system and generate a streaming URL using the Raw URL directly (bypassing DB cached link)
 router.get('/details', checkAuth(false), async (req, res) => {
   const { id, forceRefresh } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
-
-  if (forceRefresh === 'true') {
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-  } else {
-    res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=120');
-    res.setHeader('Vary', 'Accept-Encoding, X-Terabox-Cookie, Authorization');
-  }
 
   try {
     // Limit check
@@ -1327,167 +1141,63 @@ router.get('/details', checkAuth(false), async (req, res) => {
       return res.status(403).json({ status: 'error', message: limitCheck.message });
     }
 
-    // In-memory cache check to prevent Firestore reads on active playbacks
     const docRef = db.collection('videos').doc(id);
-    let now = Date.now();
-    let videoData = null;
-    const cachedEntry = memoryCache.details.get(id);
-
-    if (cachedEntry && (now - cachedEntry.timestamp < 30 * 60 * 1000)) { // 30 minutes TTL
-      videoData = cachedEntry.data;
-    } else {
-      const doc = await docRef.get();
-      if (!doc.exists) {
-        return res.status(404).json({ status: 'error', message: 'Video details not found' });
-      }
-      videoData = doc.data();
-      memoryCache.details.set(id, { data: videoData, timestamp: now });
+    const doc = await docRef.get();
+    if (!doc.exists) {
+      return res.status(404).json({ status: 'error', message: 'Video details not found' });
     }
 
+    const videoData = doc.data();
+    
     // Check if the video is hidden/reported
     if (videoData.status === 'hidden') {
       const isAdmin = req.user && req.user.role === 'admin';
       if (!isAdmin) {
-        return res.status(403).json({
-          status: 'error',
-          message: 'This video has been reported and is currently under moderator review.'
+        return res.status(403).json({ 
+          status: 'error', 
+          message: 'This video has been reported and is currently under moderator review.' 
         });
       }
     }
 
     const host = req.get('host');
     const protocol = getProtocol(req);
+    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
     const customCookie = req.headers['x-terabox-cookie'] || null;
+    const activeNdus = customCookie || systemNdus || '';
+
+    // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
+    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh})`);
+    
+    let freshDlink = "";
+    let resolvedCookie = activeNdus;
+    let freshParsed = null;
     const workerUrl = selectWorkerUrl();
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    // ⚡ INSTANT DLINK CACHE CHECK
-    // TeraBox dlinks expire every ~8 hours. We cache them on the video document
-    // with a 2-hour safety window. This turns the 5-10s TeraBox API call into
-    // a near-zero-cost Firestore field read.
-    // ═══════════════════════════════════════════════════════════════════════════
-    const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
-    const CDN_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
-    now = Date.now();
-
-    let freshDlink = '';
-    let resolvedCookie = '';
-    let cachedMeta = { sign: '', shareid: '', uk: '', timestamp: '' };
-    let directCdnUrl = '';
-
-    const cachedDlinkTs = videoData.dlinkCachedAt
-      ? (videoData.dlinkCachedAt._seconds ? videoData.dlinkCachedAt._seconds * 1000 : new Date(videoData.dlinkCachedAt).getTime())
-      : 0;
-    const cachedDlinkAge = now - cachedDlinkTs;
-
-    const cachedCdnTs = videoData.directCdnUrlCachedAt
-      ? (videoData.directCdnUrlCachedAt._seconds ? videoData.directCdnUrlCachedAt._seconds * 1000 : new Date(videoData.directCdnUrlCachedAt).getTime())
-      : 0;
-    const cachedCdnAge = now - cachedCdnTs;
-
-    const hasFreshCachedDlink = (
-      !customCookie &&
-      forceRefresh !== 'true' &&
-      videoData.dlink &&
-      cachedDlinkAge < DLINK_CACHE_TTL_MS
-    );
-
-    if (hasFreshCachedDlink) {
-      // ✅ INSTANT PATH: dlink is cached and fresh — serving instantly
-      console.log(`[Details API] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Serving instantly.`);
-      freshDlink = videoData.dlink;
-      resolvedCookie = videoData.dlinkNdus || '';
-      cachedMeta = {
-        sign: videoData.sign || '',
-        shareid: videoData.shareid || '',
-        uk: videoData.uk || '',
-        timestamp: videoData.timestamp || ''
-      };
-
-      // Check if we also have a fresh directCdnUrl
-      if (videoData.directCdnUrl && cachedCdnAge < CDN_CACHE_TTL_MS) {
-        directCdnUrl = videoData.directCdnUrl;
-        console.log(`[Details API] ⚡ Cache HIT for directCdnUrl for video ${id}`);
-      } else {
-        // Blockingly resolve direct CDN URL to ensure the client gets maximum speed playback immediately
-        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Blockingly resolving...`);
-        directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
-        if (directCdnUrl) {
-          await docRef.update({
-            directCdnUrl: directCdnUrl,
-            directCdnUrlCachedAt: new Date()
-          }).catch(e => console.error('[Details API] Failed to update direct CDN URL:', e.message));
-          memoryCache.details.delete(id);
-        }
-      }
-    } else {
-      // 🔄 CACHE MISS PATH: Blockingly resolve the dlink to ensure the client gets a fresh, working play URL immediately
-      console.log(`[Details API] 🔄 Cache MISS for video ${id}. Blockingly resolving dlink & CDN URL...`);
-      try {
-        const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
-        freshDlink = resolved.parsedData?.dlink || '';
-        resolvedCookie = resolved.activeCookie || '';
-        const parsed = resolved.parsedData || {};
-
-        if (freshDlink) {
-          // Blockingly resolve direct CDN URL for max speed
-          console.log(`[Details API] Blockingly resolving direct CDN URL on cache miss...`);
-          directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
-
-          const updatePayload = {
-            dlink: freshDlink,
-            dlinkNdus: resolvedCookie,
-            dlinkCachedAt: new Date(),
-            sign: parsed.sign || videoData.sign || '',
-            shareid: parsed.shareid || videoData.shareid || '',
-            uk: parsed.uk || videoData.uk || '',
-            timestamp: parsed.timestamp || videoData.timestamp || ''
-          };
-
-          if (directCdnUrl) {
-            updatePayload.directCdnUrl = directCdnUrl;
-            updatePayload.directCdnUrlCachedAt = new Date();
-          }
-
-          await docRef.update(updatePayload).catch(e => console.error('[Details API] Failed to update video data on cache miss:', e.message));
-          memoryCache.details.delete(id);
-
-          cachedMeta = {
-            sign: parsed.sign || videoData.sign || '',
-            shareid: parsed.shareid || videoData.shareid || '',
-            uk: parsed.uk || videoData.uk || '',
-            timestamp: parsed.timestamp || videoData.timestamp || ''
-          };
-          console.log(`[Details API] ✅ Dlink and CDN URL resolved and cached in Firestore for video ${id}`);
-        }
-      } catch (parseErr) {
-        console.error(`[Details API] Blocking dlink resolution failed for video ${id}:`, parseErr.message);
-        // Fall back to returning rawUrl proxy token as absolute fallback
-        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-        resolvedCookie = systemNdus || '';
-      }
+    try {
+      const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
+      freshParsed = resolved.parsedData;
+      freshDlink = freshParsed.dlink || "";
+      resolvedCookie = resolved.activeCookie || activeNdus;
+    } catch (parseErr) {
+      console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);
     }
 
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl, workerUrl);
-    const streamTokenMatch = proxyStreamUrl.match(/[?&]token=([^&]+)/);
-    const streamToken = streamTokenMatch ? streamTokenMatch[1] : '';
-    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}${streamToken ? `?token=${streamToken}` : ''}`;
+    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
 
+    // Return the dynamically generated video details immediately
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-      // streamUrl = worker proxy (global, always works)
-      // directCdnUrl = fast-path RAW CDN (may be region-locked, frontend tries first)
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
-      dlink: freshDlink,
-      directCdnUrl: directCdnUrl || videoData.directCdnUrl || '',
+      dlink: freshDlink, // return resolved direct link for downloader or native players
       activeCookie: resolvedCookie,
-      uk: cachedMeta.uk,
-      shareid: cachedMeta.shareid,
-      sign: cachedMeta.sign,
-      timestamp: cachedMeta.timestamp
+      uk: freshParsed ? (freshParsed.uk || "") : "",
+      shareid: freshParsed ? (freshParsed.shareid || "") : "",
+      sign: freshParsed ? (freshParsed.sign || "") : "",
+      timestamp: freshParsed ? (freshParsed.timestamp || "") : ""
     };
 
     res.json({ status: 'success', data: runtimeVideoData });
@@ -1512,9 +1222,8 @@ router.post('/report', checkAuth(false), async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Video not found.' });
     }
 
-    // Instantly update status of the video to hidden and evict from details cache
+    // Instantly update status of the video to hidden
     await videoRef.update({ status: 'hidden' });
-    memoryCache.details.delete(videoId);
 
     // Save report document
     const reportId = `rep_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
@@ -1541,8 +1250,6 @@ router.post('/report', checkAuth(false), async (req, res) => {
   }
 });
 
-// Note: memoryCache moved to top of file to prevent ReferenceErrors during initialization
-
 // 6. GET /api/video/search
 // Search public cached videos with pagination
 router.get('/search', checkAuth(false), async (req, res) => {
@@ -1550,40 +1257,19 @@ router.get('/search', checkAuth(false), async (req, res) => {
   const limitVal = parseInt(limit) || 30;
 
   try {
-    if (req.query.forceRefresh === 'true') {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    } else {
-      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=60');
-      res.setHeader('Vary', 'Accept-Encoding, X-Terabox-Cookie, Authorization');
-    }
-
     let list = [];
     let nextLastKey = null;
 
     if (query && query.trim()) {
-      const now = Date.now();
-      const cacheEntry = memoryCache.searchBase;
-      let cachedList = null;
+      // For text query, pull a larger batch and filter in-memory since Firestore doesn't support full-text search
+      const snapshot = await db.collection('videos')
+        .orderBy('parsedAt', 'desc')
+        .limit(300)
+        .get();
 
-      if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
-        cachedList = cacheEntry.data;
-      } else {
-        console.log('[Firestore Cache] Loading 300 recent videos for text search...');
-        const snapshot = await db.collection('videos')
-          .orderBy('parsedAt', 'desc')
-          .limit(300)
-          .get();
-
-        const rawList = [];
-        snapshot.forEach(doc => {
-          rawList.push(doc.data());
-        });
-        cacheEntry.data = rawList;
-        cacheEntry.timestamp = now;
-        cachedList = rawList;
-      }
-
-      list = [...cachedList];
+      snapshot.forEach(doc => {
+        list.push(doc.data());
+      });
 
       const q = query.toLowerCase().trim();
       list = list.filter(v => (v.title || '').toLowerCase().includes(q));
@@ -1592,6 +1278,7 @@ router.get('/search', checkAuth(false), async (req, res) => {
       if (order === 'viewsCount') {
         list.sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
       } else if (order === 'trending') {
+        const now = Date.now();
         list.forEach(v => {
           const ageHours = (now - getParsedAtMs(v.parsedAt)) / (3600 * 1000);
           v.trendingScore = (v.viewsCount || 0) / Math.pow(ageHours + 2, 1.2);
@@ -1620,47 +1307,44 @@ router.get('/search', checkAuth(false), async (req, res) => {
       list = list.slice(0, limitVal);
     } else {
       if (order === 'trending') {
-        const now = Date.now();
-        const cacheEntry = memoryCache.trending;
-        let cachedList = null;
+        // Fetch top 500 videos by viewsCount to find actual trending content
+        const snapshot = await db.collection('videos')
+          .orderBy('viewsCount', 'desc')
+          .limit(500)
+          .get();
 
-        if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
-          cachedList = cacheEntry.data;
-        } else {
-          console.log('[Firestore Cache] Compiling top 500 trending videos...');
-          const snapshot = await db.collection('videos')
-            .orderBy('viewsCount', 'desc')
-            .limit(500)
-            .get();
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
 
-          const rawList = [];
-          snapshot.forEach(doc => {
-            rawList.push(doc.data());
-          });
-          cacheEntry.data = rawList;
-          cacheEntry.timestamp = now;
-          cachedList = rawList;
-        }
-
-        list = [...cachedList];
+        // Filter hidden
         list = list.filter(v => v.status !== 'hidden');
 
+        // Trending = views gained in a time window
+        // Videos added recently get a boost multiplier based on how recent they are
+        const now = Date.now();
         const DAY_MS = 24 * 60 * 60 * 1000;
+
         list.forEach(v => {
           const ageMs = now - getParsedAtMs(v.parsedAt);
           const ageDays = ageMs / DAY_MS;
           const views = v.viewsCount || 0;
 
+          // Time-window boost: videos within 7 days get 3x, 30 days get 2x, 90 days get 1.5x, older get 1x
           let timeBoost = 1.0;
           if (ageDays <= 7) timeBoost = 3.0;
           else if (ageDays <= 30) timeBoost = 2.0;
           else if (ageDays <= 90) timeBoost = 1.5;
 
+          // trendingScore = views * timeBoost (old videos with very high views can still trend)
           v.trendingScore = views * timeBoost;
         });
 
+        // Sort by trendingScore descending
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
 
+
+        // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
         if (lastKey) {
           const idx = list.findIndex(v => v.id === lastKey);
@@ -1674,31 +1358,20 @@ router.get('/search', checkAuth(false), async (req, res) => {
         }
         list = paginatedList;
       } else if (order === 'forYou') {
-        const now = Date.now();
-        const cacheEntry = memoryCache.forYou;
-        let cachedList = null;
+        // Query the last 200 videos to compute personal/featured scores
+        const snapshot = await db.collection('videos')
+          .orderBy('parsedAt', 'desc')
+          .limit(200)
+          .get();
 
-        if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
-          cachedList = cacheEntry.data;
-        } else {
-          console.log('[Firestore Cache] Compiling top 200 videos for personalized recommendations...');
-          const snapshot = await db.collection('videos')
-            .orderBy('parsedAt', 'desc')
-            .limit(200)
-            .get();
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
 
-          const rawList = [];
-          snapshot.forEach(doc => {
-            rawList.push(doc.data());
-          });
-          cacheEntry.data = rawList;
-          cacheEntry.timestamp = now;
-          cachedList = rawList;
-        }
-
-        list = [...cachedList];
+        // Filter hidden
         list = list.filter(v => v.status !== 'hidden');
 
+        // Compute forYou scores
         const seedVal = parseInt(req.query.seed) || 0;
         list.forEach(v => {
           let hash = 0;
@@ -1710,8 +1383,10 @@ router.get('/search', checkAuth(false), async (req, res) => {
           v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
 
+        // Sort by forYouScore descending
         list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
 
+        // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
         if (lastKey) {
           const idx = list.findIndex(v => v.id === lastKey);
@@ -1725,84 +1400,37 @@ router.get('/search', checkAuth(false), async (req, res) => {
         }
         list = paginatedList;
       } else {
-        const now = Date.now();
-        const forceRefresh = req.query.forceRefresh === 'true';
+        // Efficient cursor pagination
+        let queryRef = db.collection('videos');
 
-        // Cache the first page of default listings (no lastKey) to reduce landing page reads
-        if (!lastKey && !forceRefresh) {
-          const isPopular = order === 'viewsCount';
-          const cacheEntry = isPopular ? memoryCache.popularBase : memoryCache.latestBase;
-
-          if (cacheEntry.data && (now - cacheEntry.timestamp < cacheEntry.ttl)) {
-            list = [...cacheEntry.data.list];
-            nextLastKey = cacheEntry.data.nextLastKey;
-          } else {
-            console.log(`[Firestore Cache] Compiling first page of ${isPopular ? 'popular' : 'latest'} videos...`);
-            let queryRef = db.collection('videos');
-
-            if (isPopular) {
-              queryRef = queryRef.orderBy('viewsCount', 'desc');
-            } else {
-              queryRef = queryRef.orderBy('parsedAt', 'desc');
-            }
-
-            const fetchLimit = limitVal + 5;
-            queryRef = queryRef.limit(fetchLimit);
-
-            const snapshot = await queryRef.get();
-            const rawList = [];
-            snapshot.forEach(doc => {
-              rawList.push(doc.data());
-            });
-
-            let filteredList = rawList.filter(v => v.status !== 'hidden');
-            filteredList = filteredList.slice(0, limitVal);
-
-            let pageNextLastKey = null;
-            if (filteredList.length >= limitVal) {
-              pageNextLastKey = filteredList[filteredList.length - 1].id;
-            }
-
-            cacheEntry.data = {
-              list: filteredList,
-              nextLastKey: pageNextLastKey
-            };
-            cacheEntry.timestamp = now;
-
-            list = [...filteredList];
-            nextLastKey = pageNextLastKey;
-          }
+        if (order === 'viewsCount') {
+          queryRef = queryRef.orderBy('viewsCount', 'desc');
         } else {
-          // Normal database pagination if lastKey is provided or forceRefresh is true
-          let queryRef = db.collection('videos');
+          queryRef = queryRef.orderBy('parsedAt', 'desc');
+        }
 
-          if (order === 'viewsCount') {
-            queryRef = queryRef.orderBy('viewsCount', 'desc');
-          } else {
-            queryRef = queryRef.orderBy('parsedAt', 'desc');
+        if (lastKey) {
+          const lastDoc = await db.collection('videos').doc(lastKey).get();
+          if (lastDoc.exists) {
+            queryRef = queryRef.startAfter(lastDoc);
           }
+        }
 
-          if (lastKey) {
-            const lastDoc = await db.collection('videos').doc(lastKey).get();
-            if (lastDoc.exists) {
-              queryRef = queryRef.startAfter(lastDoc);
-            }
-          }
+        // Fetch a bit extra in case some are hidden
+        const fetchLimit = limitVal + 5;
+        queryRef = queryRef.limit(fetchLimit);
 
-          const fetchLimit = limitVal + 5;
-          queryRef = queryRef.limit(fetchLimit);
+        const snapshot = await queryRef.get();
+        snapshot.forEach(doc => {
+          list.push(doc.data());
+        });
 
-          const snapshot = await queryRef.get();
-          snapshot.forEach(doc => {
-            list.push(doc.data());
-          });
+        // Filter hidden ones
+        list = list.filter(v => v.status !== 'hidden');
+        list = list.slice(0, limitVal);
 
-          list = list.filter(v => v.status !== 'hidden');
-          list = list.slice(0, limitVal);
-
-          if (list.length >= limitVal) {
-            nextLastKey = list[list.length - 1].id;
-          }
+        if (list.length >= limitVal) {
+          nextLastKey = list[list.length - 1].id;
         }
       }
     }
@@ -1859,28 +1487,16 @@ router.get('/resolve-internal', async (req, res) => {
 // HLS Master Playlist Route
 router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
   const { id } = req.params;
-  const { token } = req.query;
   try {
-    let exists = false;
-    const cachedEntry = memoryCache.details.get(id);
-    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
-      exists = true;
-    } else {
-      const videoRef = db.collection('videos').doc(id);
-      const videoDoc = await videoRef.get();
-      if (videoDoc.exists) {
-        exists = true;
-        memoryCache.details.set(id, { data: videoDoc.data(), timestamp: Date.now() });
-      }
-    }
-
-    if (!exists) {
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
       return res.status(404).send('#EXTM3U\n#ERROR: Video not found');
     }
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const masterPlaylist = generateMasterPlaylist(protocol, host, id, token);
+    const masterPlaylist = generateMasterPlaylist(protocol, host, id);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
     res.setHeader('Cache-Control', 'public, max-age=600'); // Cache master playlist for 10 min
@@ -1894,82 +1510,26 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
 
 // HLS Quality-Specific Sub-Playlist Route
 router.get('/hls/playlist', checkAuth(false), async (req, res) => {
-  const { id, quality, token } = req.query;
+  const { id, quality } = req.query;
   if (!id || !quality) {
     return res.status(400).send('#EXTM3U\n#ERROR: Missing id or quality parameter');
   }
 
-  let videoData = null;
   try {
-    const cachedEntry = memoryCache.details.get(id);
-    if (cachedEntry && (Date.now() - cachedEntry.timestamp < 10 * 60 * 1000)) {
-      videoData = cachedEntry.data;
-    } else {
-      const videoRef = db.collection('videos').doc(id);
-      const videoDoc = await videoRef.get();
-      if (!videoDoc.exists) {
-        return res.status(404).send('#EXTM3U\n#ERROR: Video details not found');
-      }
-      videoData = videoDoc.data();
-      memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
-    }
-    
-    // Extract ndus from token if present, otherwise fallback to checkAuth user
-    let activeCookie = '';
-    if (token) {
-      try {
-        const decryptedPayload = decryptStreamToken(token);
-        const parsedToken = JSON.parse(decryptedPayload);
-        activeCookie = parsedToken.ndus || '';
-      } catch (tokenErr) {
-        console.warn(`[HLS Playlist] Failed to decrypt token:`, tokenErr.message);
-      }
+    const videoRef = db.collection('videos').doc(id);
+    const videoDoc = await videoRef.get();
+    if (!videoDoc.exists) {
+      return res.status(404).send('#EXTM3U\n#ERROR: Video details not found');
     }
 
-    if (!activeCookie) {
-      const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-      activeCookie = req.headers['x-terabox-cookie'] || systemNdus || '';
-    }
+    const videoData = videoDoc.data();
+    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
 
-    // Check if we have fresh cached metadata needed for HLS (within 2-hour safety window)
-    const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
-    const now = Date.now();
-    const cachedDlinkTs = videoData.dlinkCachedAt
-      ? (videoData.dlinkCachedAt._seconds ? videoData.dlinkCachedAt._seconds * 1000 : new Date(videoData.dlinkCachedAt).getTime())
-      : 0;
-    const cachedDlinkAge = now - cachedDlinkTs;
-
-    const hasFreshCachedMetadata = (
-      videoData.dlink &&
-      cachedDlinkAge < DLINK_CACHE_TTL_MS &&
-      videoData.sign &&
-      videoData.shareid &&
-      videoData.uk &&
-      videoData.timestamp &&
-      videoData.fs_id
-    );
-
-    let freshParsed = null;
-
-    if (hasFreshCachedMetadata) {
-      console.log(`[HLS Playlist] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Generating sub-playlist instantly.`);
-      freshParsed = {
-        shortUrl: videoData.shortUrl || extractShortUrl(videoData.rawUrl || videoData.shortUrl),
-        uk: videoData.uk,
-        shareid: videoData.shareid,
-        fs_id: videoData.fs_id,
-        sign: videoData.sign,
-        timestamp: videoData.timestamp
-      };
-      if (videoData.dlinkNdus) {
-        activeCookie = videoData.dlinkNdus;
-      }
-    } else {
-      console.log(`[HLS Playlist] 🔄 Cache MISS or expired for video ${id}. Resolving via TeraBox API...`);
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeCookie);
-      freshParsed = resolved.parsedData;
-      activeCookie = resolved.activeCookie;
-    }
+    console.log(`[HLS Playlist] Resolving fresh link...`);
+    const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+    const freshParsed = resolved.parsedData;
+    const activeCookie = resolved.activeCookie;
 
     const host = req.get('host');
     const protocol = getProtocol(req);
@@ -1986,16 +1546,11 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     console.warn(`[HLS Playlist] Redirecting to progressive fallback for video ${id}`);
     
     try {
-      if (!videoData) {
-        const docRef = db.collection('videos').doc(id);
-        const videoDoc = await docRef.get();
-        if (videoDoc.exists) {
-          videoData = videoDoc.data();
-          memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
-        }
-      }
-
-      if (videoData) {
+      const docRef = db.collection('videos').doc(id);
+      const videoDoc = await docRef.get();
+      if (videoDoc.exists) {
+        const videoData = videoDoc.data();
+        
         const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
         const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
         
@@ -2015,12 +1570,6 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     }
   }
 });
-
-router.clearDetailsCache = (videoId) => {
-  if (memoryCache && memoryCache.details) {
-    memoryCache.details.delete(videoId);
-  }
-};
 
 router.parseWithCookieRotation = parseWithCookieRotation;
 

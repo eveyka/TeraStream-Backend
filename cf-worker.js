@@ -16,7 +16,7 @@
 // ─── Config ────────────────────────────────────────────────────────────────────
 const TURBO_CHUNKS      = 16;                    // Parallel connections
 const FIRST_CHUNK_BYTES = 1 * 1024 * 1024;      // 1 MB — optimized first chunk for faster initial playback start
-const MIN_TURBO_BYTES   = 0; // Enable turbo mode streamPipeline for all file sizes
+const MIN_TURBO_BYTES   = 100 * 1024 * 1024 * 1024; // Disable turbo mode streamPipeline to avoid chunked encoding issues
 const CACHE_TTL         = 10800;                 // 3 hours (TeraBox link validity)
 const MAX_REDIRECTS     = 5;
 
@@ -264,68 +264,55 @@ async function saveMetadataToCache(dlink, finalUrl, totalSize) {
 }
 
 /**
- * PARALLEL (MULTI-THREADED) PRE-FETCHING PIPELINE:
- * - Prefetches up to 4 chunks in parallel in the background.
- * - Uses smaller 3 MB sliding chunks to start piping sooner.
- * - Combines multiple concurrent connections to bypass TeraBox speed limits.
- * - Pipes chunks sequentially to the client at maximum aggregated bandwidth.
+ * DOUBLE-BUFFERED STREAM PIPELINE:
+ * - Streams the current chunk to the client immediately.
+ * - Prefetches the next chunk in parallel in the background.
+ * - Never blocks the stream on downloading the entire file (avoids high latency/throttling).
+ * - Bypasses TeraBox concurrency/rate-limiting by keeping at most 2 requests open.
  */
 async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initialResponsePromise = null) {
-  const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB chunks
-  const CONCURRENCY = 4;              // Fetch up to 4 chunks in parallel
+  const CHUNK_SIZE = 6 * 1024 * 1024; // 6 MB sliding chunks — larger = fewer requests = less buffering
   
   const { readable, writable } = new TransformStream();
 
   (async () => {
     try {
       let currentPos = rangeStart;
-      const prefetchQueue = [];
+      let nextPrefetchPromise = null;
 
-      // Helper function to fetch the next chunk and push it to the queue
-      const queueNextPrefetch = () => {
-        if (currentPos > rangeEnd) return;
-        const chunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
-        const start = currentPos;
-        const end = chunkEnd;
-        const promise = fetchRange(finalUrl, teraHeaders, start, end);
-        prefetchQueue.push({ promise, start, end });
-        currentPos = chunkEnd + 1;
-      };
-
-      // If we have an initial response (e.g. from the initial page load), reuse it for the first chunk
+      // If we already resolved the first chunk (initial load request), reuse it
       if (initialResponsePromise) {
-        prefetchQueue.push({
-          promise: initialResponsePromise,
-          start: rangeStart,
-          end: Math.min(rangeEnd, rangeStart + FIRST_CHUNK_BYTES - 1)
-        });
+        nextPrefetchPromise = initialResponsePromise;
         currentPos = rangeStart + FIRST_CHUNK_BYTES;
+      } else {
+        // Kick off the first chunk request
+        const firstChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
+        nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, firstChunkEnd);
+        currentPos = firstChunkEnd + 1;
       }
 
-      // Fill the queue up to CONCURRENCY limit
-      while (prefetchQueue.length < CONCURRENCY && currentPos <= rangeEnd) {
-        queueNextPrefetch();
-      }
+      while (currentPos <= rangeEnd || nextPrefetchPromise !== null) {
+        // 1. Await the current active chunk response
+        const response = await nextPrefetchPromise;
+        nextPrefetchPromise = null;
 
-      while (prefetchQueue.length > 0) {
-        // 1. Get the current active chunk from the front of the queue
-        const chunk = prefetchQueue.shift();
-        
-        // 2. Immediately start fetching a new chunk to keep the queue full
-        queueNextPrefetch();
+        // 2. Start prefetching the next chunk in parallel if there is more data remaining
+        if (currentPos <= rangeEnd) {
+          const nextChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
+          nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, nextChunkEnd);
+          currentPos = nextChunkEnd + 1;
+        }
 
-        // 3. Await the response of the current chunk
-        const response = await chunk.promise;
-
-        // 4. Pipe the bytes of this chunk to the client
+        // 3. Pipe the current chunk's stream bytes to the client (NATIVE SPEED)
         if (response && response.body) {
+          // Cloudflare's native C++ pipeline is 100x faster than a manual JS while-loop
           await response.body.pipeTo(writable, { preventClose: true });
         }
       }
     } catch (e) {
-      console.error("[Pipeline] Error during parallel progressive streaming:", e.message);
+      console.error("[Pipeline] Error during progressive streaming:", e.message);
     } finally {
-      // Safely close the stream when done
+      // Safely close the stream when all chunks are done
       try {
         const writer = writable.getWriter();
         await writer.close();
@@ -397,9 +384,9 @@ async function resolveShareLink(shorturl, ndus) {
   let listData = null;
   let successDomain = "www.1024tera.com";
 
-  // Step 1: Call share/list using rotated domains with Mobile headers (Emulate Android clienttype=3)
+  // Step 1: Call share/list using rotated domains with Mobile headers
   for (const domain of domains) {
-    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc&clienttype=3&channel=googleplay`;
+    const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
     try {
       console.log(`[Worker] Fetching list from: ${domain}`);
       const listRes = await fetch(listUrl, {
@@ -474,9 +461,8 @@ async function resolveShareLink(shorturl, ndus) {
   }
 
   // Step 2: Get streaming/download link via /share/download (No HTML scraping!)
-  // Configured to emulate Android app query parameters instead of web browser parameters
   if (sign && shareid && ukVal && fid) {
-    const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&clienttype=3&channel=googleplay&web=0`;
+    const dlUrl = `https://${successDomain}/share/download?app_id=250528&uk=${ukVal}&shareid=${shareid}&sign=${encodeURIComponent(sign)}&timestamp=${tsVal}&fid_list=[${fid}]&primaryid=${fid}&web=1`;
     try {
       console.log(`[Worker] Fetching download link from: ${successDomain}`);
       let dlRes = await fetch(dlUrl, {
@@ -910,21 +896,6 @@ export default {
         const clientRange = request.headers.get("Range");
         if (clientRange) hlsHeaders.set("Range", clientRange);
 
-        // HLS Segment Caching on Cloudflare Edge to prevent repeated TeraBox fetches
-        const cache = caches.default;
-        const cacheKey = new Request(request.url);
-        if (fileName === "segment.ts") {
-          try {
-            const cachedRes = await cache.match(cacheKey);
-            if (cachedRes) {
-              console.log(`[Worker Cache] HIT for segment: ${fileName}`);
-              return cachedRes;
-            }
-          } catch (cacheErr) {
-            console.warn(`[Worker Cache] Match error:`, cacheErr.message);
-          }
-        }
-
         const response = await fetch(dlink, {
           headers: hlsHeaders,
           redirect: "follow"
@@ -934,16 +905,6 @@ export default {
         Object.entries(corsHeaders()).forEach(([k, v]) => rh.set(k, v));
         if (fileName === "segment.ts") {
           rh.set("content-type", "video/mp2t");
-          rh.set("Cache-Control", "public, max-age=3600"); // Cache segments for 1 hour
-          
-          if (response.ok) {
-            try {
-              const cacheResponse = new Response(response.clone().body, { status: response.status, headers: rh });
-              ctx.waitUntil(cache.put(cacheKey, cacheResponse));
-            } catch (cachePutErr) {
-              console.warn(`[Worker Cache] Save error:`, cachePutErr.message);
-            }
-          }
         } else {
           rh.set("content-type", "application/x-mpegURL");
         }
@@ -971,10 +932,10 @@ export default {
       if (clientRange) {
         const m          = clientRange.match(/bytes=(\d+)-(\d*)/);
         const seekStart  = m ? parseInt(m[1]) : 0;
-        const seekEnd    = m && m[2] ? parseInt(m[2]) : null;
+        const seekEndRaw = m && m[2] ? parseInt(m[2]) : null;
 
         // Tiny probe (< 64 KB) — browser metadata check, pass through fast
-        const isProbe = seekEnd !== null && (seekEnd - seekStart) < 65536;
+        const isProbe = seekEndRaw !== null && (seekEndRaw - seekStart) < 65536;
         if (isProbe) {
           teraH.set("Range", clientRange);
           // Optimistically check cache to avoid redirect delay on metadata probe
@@ -1034,23 +995,33 @@ export default {
         let metadata = await getMetadataFromCacheOnly(dlink);
         let finalUrl;
         let totalSize = 0;
+        let sr;
 
         if (metadata) {
           finalUrl = metadata.finalUrl;
           totalSize = metadata.totalSize;
+
+          // Cache HIT: direct pass-through using pre-resolved URL (avoids redirect latency)
+          teraH.set("Range", clientRange);
+          sr = await fetch(finalUrl, { headers: teraH });
         } else {
           // Cache MISS: Fetch from dlink directly (one request!), follow redirects
           console.log("[Metadata Cache] Cache MISS on range request. Resolving on-the-fly...");
-          teraH.set("Range", "bytes=0-0"); // Tiny range probe to resolve finalUrl + totalSize
+          teraH.set("Range", clientRange);
           const resolveRes = await resolveUrl(dlink, teraH);
-          const sr = resolveRes.response;
+          sr = resolveRes.response;
           finalUrl = resolveRes.finalUrl;
           
-          if (sr && sr.status < 400) {
+          if (sr && sr.status < 400 && isResponseVideo(sr)) {
+            // Get total size from content-range or content-length
             const cr = sr.headers.get("content-range");
             if (cr) {
               const tm = cr.match(/\/(\d+)$/);
               if (tm) totalSize = parseInt(tm[1]);
+            }
+            if (!totalSize) {
+              const cl = sr.headers.get("content-length");
+              if (cl) totalSize = parseInt(cl);
             }
             
             if (finalUrl && totalSize > 0) {
@@ -1059,37 +1030,56 @@ export default {
           }
         }
 
-        // Active range streaming using progressive pre-fetching pipeline
-        const endPos = seekEnd !== null ? seekEnd : totalSize - 1;
-        
-        if (!finalUrl || totalSize <= 0) {
-          // Fallback to direct pass-through if resolution failed
-          teraH.set("Range", clientRange);
-          const resolveRes = await resolveUrl(dlink, teraH);
-          const sr = resolveRes.response;
-          if (!sr || sr.status >= 400) {
-            return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
-              status: 503,
-              headers: corsHeaders({ "Content-Type": "application/json" })
-            });
+        let srFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
+        if (srFailed && rawUrl) {
+          console.warn(`[Worker] Range request failed. Retrying with fresh link...`);
+          try {
+            const fresh = await forceResolveRawUrl();
+            dlink = fresh.dlink;
+            ndus = fresh.ndus;
+            teraH.set("Cookie", `ndus=${ndus}; lang=en;`);
+            teraH.set("Referer", getRefererForUrl(dlink));
+            teraH.set("Range", clientRange);
+            
+            // Re-fetch using fresh dlink
+            const retryRes = await resolveUrl(dlink, teraH);
+            sr = retryRes.response;
+            finalUrl = retryRes.finalUrl;
+
+            // Cache retry metadata if successful
+            if (sr && sr.status < 400 && isResponseVideo(sr)) {
+              let retryTotalSize = 0;
+              const cr = sr.headers.get("content-range");
+              if (cr) {
+                const tm = cr.match(/\/(\d+)$/);
+                if (tm) retryTotalSize = parseInt(tm[1]);
+              }
+              if (!retryTotalSize) {
+                const cl = sr.headers.get("content-length");
+                if (cl) retryTotalSize = parseInt(cl);
+              }
+              if (finalUrl && retryTotalSize > 0) {
+                ctx.waitUntil(saveMetadataToCache(dlink, finalUrl, retryTotalSize));
+              }
+            }
+          } catch (retryErr) {
+            console.error("[Worker] Fallback retry failed:", retryErr.message);
           }
-          const srh = new Headers(sr.headers);
-          Object.entries(corsHeaders({ "X-Final-URL": resolveRes.finalUrl })).forEach(([k, v]) => srh.set(k, v));
-          srh.delete("content-disposition");
-          return new Response(sr.body, { status: sr.status, headers: srh });
         }
 
-        const stream = await streamPipeline(finalUrl, teraH, seekStart, endPos);
+        let finalSrFailed = !sr || sr.status >= 400 || await isResponseErrorJson(sr);
+        if (finalSrFailed) {
+          return new Response(JSON.stringify({ error: true, errmsg: "TeraBox requires verification" }), {
+            status: 503,
+            headers: corsHeaders({ "Content-Type": "application/json" })
+          });
+        }
 
-        const srh = new Headers();
-        Object.entries(corsHeaders({ "X-Final-URL": finalUrl, "X-Turbo": "enabled" })).forEach(([k, v]) => srh.set(k, v));
-        srh.set("content-type", "video/mp4");
-        srh.set("accept-ranges", "bytes");
-        srh.set("content-range", `bytes ${seekStart}-${endPos}/${totalSize}`);
-        srh.set("content-length", String(endPos - seekStart + 1));
+        const srh = new Headers(sr.headers);
+        Object.entries(corsHeaders({ "X-Final-URL": finalUrl })).forEach(([k, v]) => srh.set(k, v));
         srh.delete("content-disposition");
-
-        return new Response(stream, { status: 206, headers: srh });
+        if (!srh.get("content-type")?.startsWith("video/")) srh.set("content-type", "video/mp4");
+        return new Response(sr.body, { status: sr.status, headers: srh });
       }
 
       // ── PATH B: Initial load (no Range) ───────────────────────────────────────

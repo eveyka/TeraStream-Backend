@@ -9,19 +9,18 @@ const { selectWorkerUrl } = require('./workerPool');
  * @param {string} videoId - Unique Firebase video ID
  * @returns {string} Master M3U8 playlist content
  */
-function generateMasterPlaylist(protocol, host, videoId, token = '') {
+function generateMasterPlaylist(protocol, host, videoId) {
   const baseUrl = `${protocol}://${host}`;
-  const tokenParam = token ? `&token=${encodeURIComponent(token)}` : '';
   return `#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,NAME="360p"
-${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_360${tokenParam}
+${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_360
 #EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480,NAME="480p"
-${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_480${tokenParam}
+${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_480
 #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,NAME="720p"
-${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_720${tokenParam}
+${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_720
 #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,NAME="1080p"
-${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_1080${tokenParam}
+${baseUrl}/api/video/hls/playlist?id=${videoId}&quality=M3U8_AUTO_1080
 `;
 }
 

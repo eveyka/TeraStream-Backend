@@ -3,7 +3,6 @@ const router = express.Router();
 const axios = require('axios');
 const { auth, db, isMock } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
-const { incrementStat } = require('../utils/stats');
 
 const FIREBASE_API_KEY = process.env.FIREBASE_WEB_API_KEY || '';
 
@@ -49,7 +48,6 @@ router.post('/register', async (req, res) => {
     };
 
     await db.collection('users').doc(uid).set(userProfile);
-    await incrementStat('totalUsers', 1);
 
     res.status(201).json({
       status: 'success',
@@ -216,7 +214,6 @@ router.post('/google', async (req, res) => {
         stats: { streamsCount: 0, downloadsCount: 0 }
       };
       await userRef.set(profile);
-      await incrementStat('totalUsers', 1);
     } else {
       profile = userDoc.data();
       if (profile.email === 'jupiterbania472@gmail.com' && profile.role !== 'admin') {

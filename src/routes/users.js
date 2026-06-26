@@ -3,8 +3,7 @@ const router = express.Router();
 const axios = require('axios');
 const crypto = require('crypto');
 const { db } = require('../config/firebase');
-const { checkAuth, clearUserCache } = require('../middleware/auth');
-const { incrementStat } = require('../utils/stats');
+const { checkAuth } = require('../middleware/auth');
 
 // Helper to parse Firestore Timestamp / serialized Timestamp / string / Date objects
 const parseExpiryDate = (exp) => {
@@ -51,7 +50,6 @@ router.put('/profile', checkAuth(true), async (req, res) => {
   try {
     const userRef = db.collection('users').doc(uid);
     await userRef.update(updates);
-    clearUserCache(uid);
 
     res.json({
       status: 'success',
@@ -79,8 +77,6 @@ router.delete('/profile', checkAuth(true), async (req, res) => {
   try {
     // Remove from users collection
     await db.collection('users').doc(uid).delete();
-    clearUserCache(uid);
-    await incrementStat('totalUsers', -1);
     
     // In production, we'd also delete their auth record using firebase-admin auth.deleteUser(uid)
     res.json({
@@ -138,8 +134,6 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
       role: 'premium',
       premiumPlan: premiumPlan
     });
-    clearUserCache(uid);
-    await incrementStat('totalRevenue', premiumPlan.pricePaid);
 
     // Fetch updated profile
     const updatedDoc = await userRef.get();
@@ -369,8 +363,6 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
       role: 'premium',
       premiumPlan: premiumPlan
     });
-    clearUserCache(uid);
-    await incrementStat('totalRevenue', premiumPlan.pricePaid);
 
     // Fetch updated profile
     const updatedDoc = await userRef.get();
@@ -465,7 +457,6 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
       coins: newCoins,
       premiumPlan: premiumPlan
     });
-    clearUserCache(uid);
 
     const updatedDoc = await userRef.get();
 

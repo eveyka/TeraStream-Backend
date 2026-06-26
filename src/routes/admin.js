@@ -128,54 +128,32 @@ router.use(restrictTo(['admin']));
 // Returns summary statistics for admin dashboard
 router.get('/stats', async (req, res) => {
   try {
-    let totalUsers = 0;
+    // Aggregate Total Users
+    const usersSnapshot = await db.collection('users').get();
+    const totalUsers = usersSnapshot.size;
+
+    // Aggregate Total Streams, Downloads, and SaaS Revenue
     let totalStreams = 0;
     let totalDownloads = 0;
     let totalRevenue = 0;
 
-    // Attempt to load from global settings/stats document
-    const statsDoc = await db.collection('settings').doc('stats').get();
-    if (statsDoc.exists) {
-      const statsData = statsDoc.data();
-      totalUsers = statsData.totalUsers || 0;
-      totalStreams = statsData.totalStreams || 0;
-      totalDownloads = statsData.totalDownloads || 0;
-      totalRevenue = statsData.totalRevenue || 0;
-    } else {
-      // First-time fallback / dynamic initialization of counters
-      console.log('[Stats Admin] Global stats doc not found. Compiling metrics from collections...');
-      const usersSnapshot = await db.collection('users').get();
-      totalUsers = usersSnapshot.size;
-
-      usersSnapshot.forEach(doc => {
-        const data = doc.data();
-        if (data.stats) {
-          totalStreams += data.stats.streamsCount || 0;
-          totalDownloads += data.stats.downloadsCount || 0;
-        }
-        if (data.developerPlan && data.developerPlan.pricePaid) {
-          totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
-        }
-        if (data.premiumPlan && data.premiumPlan.pricePaid) {
-          totalRevenue += parseFloat(data.premiumPlan.pricePaid) || 0;
-        }
-      });
-
-      if (totalDownloads === 0) {
-        try {
-          const dlSnapshot = await db.collection('downloads').get();
-          totalDownloads = dlSnapshot.size;
-        } catch (_) {}
+    usersSnapshot.forEach(doc => {
+      const data = doc.data();
+      if (data.stats) {
+        totalStreams += data.stats.streamsCount || 0;
+        totalDownloads += data.stats.downloadsCount || 0;
       }
+      if (data.developerPlan && data.developerPlan.pricePaid) {
+        totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
+      }
+    });
 
-      // Initialize stats document in Firestore
-      await db.collection('settings').doc('stats').set({
-        totalUsers,
-        totalStreams,
-        totalDownloads,
-        totalRevenue
-      });
-      console.log('[Stats Admin] Initialized settings/stats document with current counts.');
+    // Fallback: Check downloads collection size if stats are empty
+    if (totalDownloads === 0) {
+      try {
+        const dlSnapshot = await db.collection('downloads').get();
+        totalDownloads = dlSnapshot.size;
+      } catch (_) {}
     }
 
     // Server Health metrics
@@ -203,7 +181,7 @@ router.get('/stats', async (req, res) => {
     });
   } catch (error) {
     console.error('[Admin API] Stats fetch error:', error.message);
-    res.status(500).json({ status: 'error', message: 'Failed to fetch dashboard statistics.' });
+    res.status(500).json({ status: 'error', message: error.message });
   }
 });
 
@@ -1057,24 +1035,12 @@ router.post('/reports/resolve', async (req, res) => {
       const videoDoc = await videoRef.get();
       if (videoDoc.exists) {
         await videoRef.update({ status: 'public' });
-        try {
-          const videoRouter = require('./video');
-          if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
-            videoRouter.clearDetailsCache(videoId);
-          }
-        } catch (_) {}
       }
       await reportRef.update({ status: 'resolved', resolvedAt: new Date() });
       res.json({ status: 'success', message: 'Video status restored to public view.' });
     } else if (action === 'delete') {
       // Delete video document from collection
       await db.collection('videos').doc(videoId).delete();
-      try {
-        const videoRouter = require('./video');
-        if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
-          videoRouter.clearDetailsCache(videoId);
-        }
-      } catch (_) {}
       await reportRef.update({ status: 'deleted', resolvedAt: new Date() });
       res.json({ status: 'success', message: 'Video permanently deleted from the database.' });
     } else {
@@ -1097,12 +1063,6 @@ router.delete('/video/:id', async (req, res) => {
       return res.status(404).json({ status: 'error', message: 'Video not found.' });
     }
     await videoRef.delete();
-    try {
-      const videoRouter = require('./video');
-      if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
-        videoRouter.clearDetailsCache(id);
-      }
-    } catch (_) {}
     res.json({ status: 'success', message: 'Video cached record deleted successfully.' });
   } catch (error) {
     console.error('[Admin API] Delete video error:', error.message);
@@ -1144,12 +1104,6 @@ router.put('/video/:id', upload.single('thumbnail'), async (req, res) => {
 
     if (Object.keys(updates).length > 0) {
       await videoRef.update(updates);
-      try {
-        const videoRouter = require('./video');
-        if (videoRouter && typeof videoRouter.clearDetailsCache === 'function') {
-          videoRouter.clearDetailsCache(id);
-        }
-      } catch (_) {}
     }
 
     res.json({
@@ -1196,12 +1150,6 @@ router.put('/settings', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('settings').doc('global').set(updates, { merge: true });
-    try {
-      const limitsUtil = require('../utils/limits');
-      if (limitsUtil && typeof limitsUtil.clearSettingsCache === 'function') {
-        limitsUtil.clearSettingsCache();
-      }
-    } catch (_) {}
     res.json({ status: 'success', message: 'Global system settings updated successfully.', data: updates });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
