@@ -264,55 +264,68 @@ async function saveMetadataToCache(dlink, finalUrl, totalSize) {
 }
 
 /**
- * DOUBLE-BUFFERED STREAM PIPELINE:
- * - Streams the current chunk to the client immediately.
- * - Prefetches the next chunk in parallel in the background.
- * - Never blocks the stream on downloading the entire file (avoids high latency/throttling).
- * - Bypasses TeraBox concurrency/rate-limiting by keeping at most 2 requests open.
+ * PARALLEL (MULTI-THREADED) PRE-FETCHING PIPELINE:
+ * - Prefetches up to 4 chunks in parallel in the background.
+ * - Uses smaller 3 MB sliding chunks to start piping sooner.
+ * - Combines multiple concurrent connections to bypass TeraBox speed limits.
+ * - Pipes chunks sequentially to the client at maximum aggregated bandwidth.
  */
 async function streamPipeline(finalUrl, teraHeaders, rangeStart, rangeEnd, initialResponsePromise = null) {
-  const CHUNK_SIZE = 6 * 1024 * 1024; // 6 MB sliding chunks — larger = fewer requests = less buffering
+  const CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB chunks
+  const CONCURRENCY = 4;              // Fetch up to 4 chunks in parallel
   
   const { readable, writable } = new TransformStream();
 
   (async () => {
     try {
       let currentPos = rangeStart;
-      let nextPrefetchPromise = null;
+      const prefetchQueue = [];
 
-      // If we already resolved the first chunk (initial load request), reuse it
+      // Helper function to fetch the next chunk and push it to the queue
+      const queueNextPrefetch = () => {
+        if (currentPos > rangeEnd) return;
+        const chunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
+        const start = currentPos;
+        const end = chunkEnd;
+        const promise = fetchRange(finalUrl, teraHeaders, start, end);
+        prefetchQueue.push({ promise, start, end });
+        currentPos = chunkEnd + 1;
+      };
+
+      // If we have an initial response (e.g. from the initial page load), reuse it for the first chunk
       if (initialResponsePromise) {
-        nextPrefetchPromise = initialResponsePromise;
+        prefetchQueue.push({
+          promise: initialResponsePromise,
+          start: rangeStart,
+          end: Math.min(rangeEnd, rangeStart + FIRST_CHUNK_BYTES - 1)
+        });
         currentPos = rangeStart + FIRST_CHUNK_BYTES;
-      } else {
-        // Kick off the first chunk request
-        const firstChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
-        nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, firstChunkEnd);
-        currentPos = firstChunkEnd + 1;
       }
 
-      while (currentPos <= rangeEnd || nextPrefetchPromise !== null) {
-        // 1. Await the current active chunk response
-        const response = await nextPrefetchPromise;
-        nextPrefetchPromise = null;
+      // Fill the queue up to CONCURRENCY limit
+      while (prefetchQueue.length < CONCURRENCY && currentPos <= rangeEnd) {
+        queueNextPrefetch();
+      }
 
-        // 2. Start prefetching the next chunk in parallel if there is more data remaining
-        if (currentPos <= rangeEnd) {
-          const nextChunkEnd = Math.min(rangeEnd, currentPos + CHUNK_SIZE - 1);
-          nextPrefetchPromise = fetchRange(finalUrl, teraHeaders, currentPos, nextChunkEnd);
-          currentPos = nextChunkEnd + 1;
-        }
+      while (prefetchQueue.length > 0) {
+        // 1. Get the current active chunk from the front of the queue
+        const chunk = prefetchQueue.shift();
+        
+        // 2. Immediately start fetching a new chunk to keep the queue full
+        queueNextPrefetch();
 
-        // 3. Pipe the current chunk's stream bytes to the client (NATIVE SPEED)
+        // 3. Await the response of the current chunk
+        const response = await chunk.promise;
+
+        // 4. Pipe the bytes of this chunk to the client
         if (response && response.body) {
-          // Cloudflare's native C++ pipeline is 100x faster than a manual JS while-loop
           await response.body.pipeTo(writable, { preventClose: true });
         }
       }
     } catch (e) {
-      console.error("[Pipeline] Error during progressive streaming:", e.message);
+      console.error("[Pipeline] Error during parallel progressive streaming:", e.message);
     } finally {
-      // Safely close the stream when all chunks are done
+      // Safely close the stream when done
       try {
         const writer = writable.getWriter();
         await writer.close();
@@ -958,10 +971,10 @@ export default {
       if (clientRange) {
         const m          = clientRange.match(/bytes=(\d+)-(\d*)/);
         const seekStart  = m ? parseInt(m[1]) : 0;
-        const seekEndRaw = m && m[2] ? parseInt(m[2]) : null;
+        const seekEnd    = m && m[2] ? parseInt(m[2]) : null;
 
         // Tiny probe (< 64 KB) — browser metadata check, pass through fast
-        const isProbe = seekEndRaw !== null && (seekEndRaw - seekStart) < 65536;
+        const isProbe = seekEnd !== null && (seekEnd - seekStart) < 65536;
         if (isProbe) {
           teraH.set("Range", clientRange);
           // Optimistically check cache to avoid redirect delay on metadata probe
@@ -1016,11 +1029,6 @@ export default {
           if (!rh.get("content-type")?.startsWith("video/")) rh.set("content-type", "video/mp4");
           return new Response(response.body, { status: response.status, headers: rh });
         }
-
-        // Parse range bytes
-        const m          = clientRange.match(/bytes=(\d+)-(\d*)/);
-        const seekStart  = m ? parseInt(m[1]) : 0;
-        const seekEnd    = m && m[2] ? parseInt(m[2]) : null;
 
         // Check cache first for pre-resolved redirect URL to bypass redirect latency
         let metadata = await getMetadataFromCacheOnly(dlink);

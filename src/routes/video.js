@@ -327,11 +327,19 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
-    // Proactively resolve direct CDN URL for instant client-side playback bypass
-    let directCdnUrl = "";
+    // Proactively resolve direct CDN URL in background to prevent blocking the parse response
     if (parsedData.dlink) {
-      console.log(`[Parse API] Proactively resolving direct CDN URL for video ${videoId}...`);
-      directCdnUrl = await resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl);
+      console.log(`[Parse API] Resolving direct CDN URL in background for video ${videoId}...`);
+      resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl)
+        .then(async (resolvedCdn) => {
+          if (resolvedCdn) {
+            await db.collection('videos').doc(videoId).set({
+              directCdnUrl: resolvedCdn,
+              directCdnUrlCachedAt: new Date()
+            }, { merge: true }).catch(e => console.error('[Parse API] Failed to save background direct CDN URL:', e.message));
+          }
+        })
+        .catch(e => console.warn('[Parse API] Background direct CDN URL resolution failed:', e.message));
     }
 
     // Upload thumbnail immediately to Cloudflare R2
@@ -1380,16 +1388,19 @@ router.get('/details', checkAuth(false), async (req, res) => {
         directCdnUrl = videoData.directCdnUrl;
         console.log(`[Details API] ⚡ Cache HIT for directCdnUrl for video ${id}`);
       } else {
-        // Resolve directCdnUrl blockingly
-        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Resolving directCdnUrl blockingly...`);
-        directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
-        if (directCdnUrl) {
-          await docRef.update({
-            directCdnUrl,
-            directCdnUrlCachedAt: new Date()
-          });
-          memoryCache.details.delete(id);
-        }
+        // Resolve directCdnUrl in background to prevent blocking the API response
+        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Resolving in background...`);
+        resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl)
+          .then(async (resolvedCdn) => {
+            if (resolvedCdn) {
+              await docRef.update({
+                directCdnUrl: resolvedCdn,
+                directCdnUrlCachedAt: new Date()
+              }).catch(e => console.error('[Details API] Failed to update direct CDN URL:', e.message));
+              memoryCache.details.delete(id);
+            }
+          })
+          .catch(e => console.warn('[Details API] Background direct CDN URL resolution failed:', e.message));
       }
     } else {
       // 🔄 CACHE MISS PATH: Blockingly resolve the dlink to ensure the client gets a fresh, working play URL immediately
@@ -1401,15 +1412,23 @@ router.get('/details', checkAuth(false), async (req, res) => {
         const parsed = resolved.parsedData || {};
 
         if (freshDlink) {
-          // Proactively resolve the direct CDN URL too
-          directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
+          // Resolve directCdnUrl in background to prevent blocking the API response
+          resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl)
+            .then(async (resolvedCdn) => {
+              if (resolvedCdn) {
+                await docRef.update({
+                  directCdnUrl: resolvedCdn,
+                  directCdnUrlCachedAt: new Date()
+                }).catch(e => console.error('[Details API] Failed to update direct CDN URL on cache miss:', e.message));
+                memoryCache.details.delete(id);
+              }
+            })
+            .catch(e => console.warn('[Details API] Background direct CDN URL resolution failed:', e.message));
 
           await docRef.update({
             dlink: freshDlink,
             dlinkNdus: resolvedCookie,
             dlinkCachedAt: new Date(),
-            directCdnUrl: directCdnUrl || "",
-            directCdnUrlCachedAt: directCdnUrl ? new Date() : null,
             sign: parsed.sign || videoData.sign || '',
             shareid: parsed.shareid || videoData.shareid || '',
             uk: parsed.uk || videoData.uk || '',
@@ -1423,7 +1442,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
             uk: parsed.uk || videoData.uk || '',
             timestamp: parsed.timestamp || videoData.timestamp || ''
           };
-          console.log(`[Details API] ✅ Dlink & CDN URL resolved and cached in Firestore for video ${id}`);
+          console.log(`[Details API] ✅ Dlink resolved and cached in Firestore for video ${id} (CDN URL resolving in background)`);
         }
       } catch (parseErr) {
         console.error(`[Details API] Blocking dlink resolution failed for video ${id}:`, parseErr.message);
