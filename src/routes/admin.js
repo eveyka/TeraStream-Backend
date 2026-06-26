@@ -33,7 +33,7 @@ async function getActiveCookies() {
       list.push({ id: doc.id, ...doc.data() });
     });
     cachedActiveCookies = list;
-    cacheExpiry = now + 60 * 1000; // Cache for 60 seconds
+    cacheExpiry = now + 24 * 60 * 60 * 1000; // Cache for 24 hours (cleared instantly on cookie mutation)
     return list;
   } catch (err) {
     console.error('[Admin] Error fetching cookies from Firestore:', err.message);
@@ -1150,6 +1150,12 @@ router.put('/settings', async (req, res) => {
       updatedAt: new Date()
     };
     await db.collection('settings').doc('global').set(updates, { merge: true });
+    try {
+      const { clearSettingsCache } = require('../utils/limits');
+      clearSettingsCache();
+    } catch (e) {
+      console.warn('[Admin] Failed to clear settings cache:', e.message);
+    }
     res.json({ status: 'success', message: 'Global system settings updated successfully.', data: updates });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });

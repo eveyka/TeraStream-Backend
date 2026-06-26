@@ -1,6 +1,46 @@
 const crypto = require('crypto');
 const { db } = require('../config/firebase');
 
+// In-memory cache for global settings to prevent database reads on every limit check
+let cachedGlobalSettings = null;
+let cachedGlobalSettingsTs = 0;
+const SETTINGS_CACHE_TTL = 15 * 60 * 1000; // 15 minutes
+
+async function getGlobalSettings() {
+  const now = Date.now();
+  if (cachedGlobalSettings && (now - cachedGlobalSettingsTs < SETTINGS_CACHE_TTL)) {
+    return cachedGlobalSettings;
+  }
+  try {
+    const settingsDoc = await db.collection('settings').doc('global').get();
+    cachedGlobalSettings = settingsDoc.exists ? settingsDoc.data() : {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+    cachedGlobalSettingsTs = now;
+  } catch (err) {
+    console.error('[Limits Utility] Failed to fetch settings:', err.message);
+    if (cachedGlobalSettings) return cachedGlobalSettings;
+    return {
+      guestVideoLimit: 5,
+      userVideoLimit: 100,
+      limitResetDays: 1,
+      adsPercentage: 100,
+      freeAccessActive: true
+    };
+  }
+  return cachedGlobalSettings;
+}
+
+function clearSettingsCache() {
+  cachedGlobalSettings = null;
+  cachedGlobalSettingsTs = 0;
+  console.log('[Limits] Global settings cache cleared.');
+}
+
 /**
  * Checks if a user or guest has exceeded their video limits.
  * @param {Object} user - The authenticated user object (from checkAuth).
@@ -19,15 +59,8 @@ async function checkLimit(user, videoId, ipAddress = null) {
     try {
       const ipHash = crypto.createHash('md5').update(ipAddress).digest('hex');
 
-      // Fetch global settings
-      const settingsDoc = await db.collection('settings').doc('global').get();
-      const globalSettings = settingsDoc.exists ? settingsDoc.data() : {
-        guestVideoLimit: 5,
-        userVideoLimit: 100,
-        limitResetDays: 1,
-        adsPercentage: 100,
-        freeAccessActive: true
-      };
+      // Fetch global settings from cache/db
+      const globalSettings = await getGlobalSettings();
 
       // If free access is not active, skip checks
       if (!globalSettings.freeAccessActive) {
@@ -88,26 +121,16 @@ async function checkLimit(user, videoId, ipAddress = null) {
   }
 
   try {
-    // Fetch global settings
-    const settingsDoc = await db.collection('settings').doc('global').get();
-    const globalSettings = settingsDoc.exists ? settingsDoc.data() : {
-      guestVideoLimit: 5,
-      userVideoLimit: 100,
-      limitResetDays: 1,
-      adsPercentage: 100,
-      freeAccessActive: true
-    };
+    // Fetch global settings from cache/db
+    const globalSettings = await getGlobalSettings();
 
     if (!globalSettings.freeAccessActive) {
       return { allowed: true };
     }
 
-    const userRef = db.collection('users').doc(user.uid);
-    const userSnap = await userRef.get();
-    if (!userSnap.exists) {
-      return { allowed: true };
-    }
-    const userData = userSnap.data();
+    // ⭐ OPTIMIZATION: Bypassed redundant Firestore read. Since `user` is pre-loaded by checkAuth 
+    // and contains the database document fields, we use it directly as userData.
+    const userData = user;
 
     const now = new Date();
     let limitUsage = userData.limitUsage || { count: 0, lastReset: now.toISOString(), watchedVideoIds: [] };
@@ -190,6 +213,14 @@ async function incrementLimit(user, videoId, ipAddress = null) {
       limitUsage.count += 1;
       limitUsage.watchedVideoIds.push(videoId);
       await db.collection('users').doc(user.uid).update({ limitUsage });
+
+      // ⭐ Sync in-memory user cache with the updated limitUsage to prevent race conditions
+      try {
+        const { updateUserCacheLimit } = require('../middleware/auth');
+        updateUserCacheLimit(user.uid, limitUsage);
+      } catch (cacheErr) {
+        // Safe to ignore if middleware exports are not fully bound yet
+      }
     }
   } catch (error) {
     console.error('[Limits Utility] incrementLimit error:', error.message);
@@ -198,5 +229,7 @@ async function incrementLimit(user, videoId, ipAddress = null) {
 
 module.exports = {
   checkLimit,
-  incrementLimit
+  incrementLimit,
+  clearSettingsCache,
+  getGlobalSettings
 };

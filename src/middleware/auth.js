@@ -21,6 +21,21 @@ const parseExpiryDate = (exp) => {
  * Supports public/optional auth (bypasses for guest users instead of throwing 401).
  * @param {boolean} required - If true, throws 401 if token is missing.
  */
+const userCache = new Map();
+const USER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
+
+function clearUserCache(uid) {
+  if (uid) {
+    userCache.delete(uid);
+    console.log(`[Auth Cache] Cleared cache for user: ${uid}`);
+  }
+}
+
+/**
+ * Middleware to verify Firebase ID tokens.
+ * Supports public/optional auth (bypasses for guest users instead of throwing 401).
+ * @param {boolean} required - If true, throws 401 if token is missing.
+ */
 function checkAuth(required = true) {
   return async (req, res, next) => {
     const authHeader = req.headers.authorization;
@@ -47,22 +62,38 @@ function checkAuth(required = true) {
       const decodedToken = await auth.verifyIdToken(token);
       const uid = decodedToken.uid;
 
-      // Retrieve additional profile data from database (role, status)
-      const userDoc = await db.collection('users').doc(uid).get();
-      
-      let userProfile = {};
-      if (userDoc.exists) {
-        userProfile = userDoc.data();
+      // Check cache first
+      const cached = userCache.get(uid);
+      let userProfile = null;
+      let isNewUser = false;
+      let roleMismatch = false;
+
+      if (cached && (Date.now() - cached.timestamp < USER_CACHE_TTL_MS)) {
+        userProfile = { ...cached.data };
       } else {
-        // First-time registration or login sync fallback
-        userProfile = {
-          uid: uid,
-          email: decodedToken.email || '',
-          username: decodedToken.name || decodedToken.email?.split('@')[0] || 'TeraStream User',
-          role: decodedToken.role || 'user',
-          status: 'active',
-          joinedAt: new Date()
-        };
+        const userDoc = await db.collection('users').doc(uid).get();
+        if (userDoc.exists) {
+          userProfile = userDoc.data();
+          if (userDoc.data().role !== decodedToken.role && decodedToken.role) {
+            roleMismatch = true;
+          }
+        } else {
+          isNewUser = true;
+          userProfile = {
+            uid: uid,
+            email: decodedToken.email || '',
+            username: decodedToken.name || decodedToken.email?.split('@')[0] || 'TeraStream User',
+            role: decodedToken.role || 'user',
+            status: 'active',
+            joinedAt: new Date()
+          };
+        }
+
+        // Cache the profile
+        userCache.set(uid, {
+          data: { ...userProfile },
+          timestamp: Date.now()
+        });
       }
 
       // Automatically override role to 'admin' for the master email
@@ -85,23 +116,25 @@ function checkAuth(required = true) {
             // Expiry date is valid and is in the past — downgrade
             userProfile.role = 'user';
             userProfile.premiumPlan.status = 'expired';
-            if (userDoc.exists) {
-              await db.collection('users').doc(uid).update({
-                role: 'user',
-                'premiumPlan.status': 'expired'
-              });
-              console.log(`[Auth Middleware] Premium expired for user ${uid}. Downgraded to user role.`);
-            }
+            await db.collection('users').doc(uid).update({
+              role: 'user',
+              'premiumPlan.status': 'expired'
+            });
+            console.log(`[Auth Middleware] Premium expired for user ${uid}. Downgraded to user role.`);
+            userCache.set(uid, {
+              data: { ...userProfile },
+              timestamp: Date.now()
+            });
           }
           // else: expiry is in the future — keep as premium (no action)
         }
         // else: no expiresAt means LIFETIME premium — keep as premium
       }
 
-      if (!userDoc.exists) {
+      if (isNewUser) {
         // Auto-save user record if not present
         await db.collection('users').doc(uid).set(userProfile);
-      } else if (userDoc.data().role !== userProfile.role) {
+      } else if (roleMismatch) {
         // Sync role to database if it changed (e.g. from user to admin)
         await db.collection('users').doc(uid).update({ role: userProfile.role });
       }
@@ -135,5 +168,6 @@ function restrictTo(allowedRoles) {
 
 module.exports = {
   checkAuth,
-  restrictTo
+  restrictTo,
+  clearUserCache
 };
