@@ -31,6 +31,39 @@ const httpAgent = new http.Agent({
   keepAliveMsecs: 5000
 });
 
+// Configure global Axios Keep-Alive defaults
+axios.defaults.httpsAgent = httpsAgent;
+axios.defaults.httpAgent = httpAgent;
+
+/**
+ * Resolves the final direct CDN URL by calling the Cloudflare Worker in geturl mode.
+ */
+async function resolveDirectCdnUrl(dlink, ndus, workerUrl) {
+  if (!dlink || !workerUrl) return '';
+  try {
+    const tokenPayload = JSON.stringify({ dlink, ndus });
+    const token = encryptStreamToken(tokenPayload);
+    const geturlUrl = `${workerUrl.replace(/\/$/, '')}?mode=geturl&token=${encodeURIComponent(token)}`;
+    
+    // Call the worker with a 8s timeout
+    const res = await axios.get(geturlUrl, {
+      timeout: 8000,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'X-Signature': process.env.STREAM_SECRET_KEY || 'default_secret_key_change_me_!'
+      }
+    });
+    
+    if (res.data && !res.data.error && res.data.finalUrl) {
+      console.log(`[DirectCDN] Successfully resolved direct CDN URL via worker.`);
+      return res.data.finalUrl;
+    }
+  } catch (err) {
+    console.warn(`[DirectCDN] Failed to resolve final CDN URL:`, err.message);
+  }
+  return '';
+}
+
 // Default system cookie — no hardcoded fallback
 const DEFAULT_NDUS = '';
 
@@ -294,6 +327,13 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
+    // Proactively resolve direct CDN URL for instant client-side playback bypass
+    let directCdnUrl = "";
+    if (parsedData.dlink) {
+      console.log(`[Parse API] Proactively resolving direct CDN URL for video ${videoId}...`);
+      directCdnUrl = await resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl);
+    }
+
     // Upload thumbnail immediately to Cloudflare R2
     const r2Key = `thumbnails/${videoId}.jpg`;
     let finalThumbnailUrl = buildThumbnailUrl(protocol, host, videoId);
@@ -331,7 +371,12 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
-        activeCookie: activeCookie
+        directCdnUrl: directCdnUrl,
+        activeCookie: activeCookie,
+        sign: parsedData.sign || "",
+        shareid: parsedData.shareid || "",
+        uk: parsedData.uk || "",
+        timestamp: parsedData.timestamp || ""
       }
     });
   } catch (error) {
@@ -841,7 +886,18 @@ router.post('/play', checkAuth(false), async (req, res) => {
         likesCount: 0,
         isFeatured: false,
         isNew: false,
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
+        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null,
+        
+        // Cache fields for details acceleration
+        dlink: req.body.dlink || "",
+        dlinkNdus: req.body.activeCookie || req.body.ndus || "",
+        dlinkCachedAt: req.body.dlink ? new Date() : null,
+        directCdnUrl: req.body.directCdnUrl || "",
+        directCdnUrlCachedAt: req.body.directCdnUrl ? new Date() : null,
+        sign: req.body.sign || "",
+        shareid: req.body.shareid || "",
+        uk: req.body.uk || "",
+        timestamp: req.body.timestamp || ""
       };
       await videoRef.set(videoCache);
       console.log(`[Video Play] Registered video ${videoId} in Firestore on first play.`);
@@ -868,6 +924,21 @@ router.post('/play', checkAuth(false), async (req, res) => {
         updates.thumbnail = thumbnail;
       }
 
+      // Sync fresh streaming caches if client provides them
+      if (req.body.dlink) {
+        updates.dlink = req.body.dlink;
+        updates.dlinkNdus = req.body.activeCookie || req.body.ndus || "";
+        updates.dlinkCachedAt = new Date();
+      }
+      if (req.body.directCdnUrl) {
+        updates.directCdnUrl = req.body.directCdnUrl;
+        updates.directCdnUrlCachedAt = new Date();
+      }
+      if (req.body.sign) updates.sign = req.body.sign;
+      if (req.body.shareid) updates.shareid = req.body.shareid;
+      if (req.body.uk) updates.uk = req.body.uk;
+      if (req.body.timestamp) updates.timestamp = req.body.timestamp;
+
       // Check if it's eligible for a coin reward
       if (videoData.isNew === true) {
         updates.isNew = false; // Reset the flag so coins aren't earned again
@@ -889,6 +960,8 @@ router.post('/play', checkAuth(false), async (req, res) => {
         }
       }
       await videoRef.update(updates);
+      // Evict details cache to keep Firestore in sync with cache
+      memoryCache.details.delete(videoId);
     }
 
     // If user is logged in (not guest), save/update history
@@ -982,7 +1055,18 @@ router.post('/download', checkAuth(false), async (req, res) => {
         viewsCount: Math.floor(Math.random() * 2500) + 500,
         downloadsCount: 1,
         likesCount: 0,
-        isFeatured: false
+        isFeatured: false,
+        
+        // Cache fields for details acceleration
+        dlink: req.body.dlink || "",
+        dlinkNdus: req.body.activeCookie || req.body.ndus || "",
+        dlinkCachedAt: req.body.dlink ? new Date() : null,
+        directCdnUrl: req.body.directCdnUrl || "",
+        directCdnUrlCachedAt: req.body.directCdnUrl ? new Date() : null,
+        sign: req.body.sign || "",
+        shareid: req.body.shareid || "",
+        uk: req.body.uk || "",
+        timestamp: req.body.timestamp || ""
       };
       await videoRef.set(videoData);
       console.log(`[Video Download] Registered video ${videoId} in Firestore on download.`);
@@ -996,8 +1080,26 @@ router.post('/download', checkAuth(false), async (req, res) => {
         updates.thumbnail = thumbnail;
         videoData.thumbnail = thumbnail;
       }
+
+      // Sync fresh streaming caches if client provides them
+      if (req.body.dlink) {
+        updates.dlink = req.body.dlink;
+        updates.dlinkNdus = req.body.activeCookie || req.body.ndus || "";
+        updates.dlinkCachedAt = new Date();
+      }
+      if (req.body.directCdnUrl) {
+        updates.directCdnUrl = req.body.directCdnUrl;
+        updates.directCdnUrlCachedAt = new Date();
+      }
+      if (req.body.sign) updates.sign = req.body.sign;
+      if (req.body.shareid) updates.shareid = req.body.shareid;
+      if (req.body.uk) updates.uk = req.body.uk;
+      if (req.body.timestamp) updates.timestamp = req.body.timestamp;
+
       await videoRef.update(updates);
       videoData.downloadsCount = currentDownloads + 1;
+      // Evict details cache to keep Firestore in sync with cache
+      memoryCache.details.delete(videoId);
     }
 
     // Track download record
@@ -1236,16 +1338,23 @@ router.get('/details', checkAuth(false), async (req, res) => {
     // a near-zero-cost Firestore field read.
     // ═══════════════════════════════════════════════════════════════════════════
     const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+    const CDN_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
     now = Date.now();
 
     let freshDlink = '';
     let resolvedCookie = '';
     let cachedMeta = { sign: '', shareid: '', uk: '', timestamp: '' };
+    let directCdnUrl = '';
 
     const cachedDlinkTs = videoData.dlinkCachedAt
       ? (videoData.dlinkCachedAt._seconds ? videoData.dlinkCachedAt._seconds * 1000 : new Date(videoData.dlinkCachedAt).getTime())
       : 0;
     const cachedDlinkAge = now - cachedDlinkTs;
+
+    const cachedCdnTs = videoData.directCdnUrlCachedAt
+      ? (videoData.directCdnUrlCachedAt._seconds ? videoData.directCdnUrlCachedAt._seconds * 1000 : new Date(videoData.directCdnUrlCachedAt).getTime())
+      : 0;
+    const cachedCdnAge = now - cachedCdnTs;
 
     const hasFreshCachedDlink = (
       !customCookie &&
@@ -1255,7 +1364,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     );
 
     if (hasFreshCachedDlink) {
-      // ✅ INSTANT PATH: dlink is cached and fresh — no TeraBox API call needed (~50ms total)
+      // ✅ INSTANT PATH: dlink is cached and fresh — serving instantly
       console.log(`[Details API] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Serving instantly.`);
       freshDlink = videoData.dlink;
       resolvedCookie = videoData.dlinkNdus || '';
@@ -1265,40 +1374,63 @@ router.get('/details', checkAuth(false), async (req, res) => {
         uk: videoData.uk || '',
         timestamp: videoData.timestamp || ''
       };
+
+      // Check if we also have a fresh directCdnUrl
+      if (videoData.directCdnUrl && cachedCdnAge < CDN_CACHE_TTL_MS) {
+        directCdnUrl = videoData.directCdnUrl;
+        console.log(`[Details API] ⚡ Cache HIT for directCdnUrl for video ${id}`);
+      } else {
+        // Resolve directCdnUrl blockingly
+        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Resolving directCdnUrl blockingly...`);
+        directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
+        if (directCdnUrl) {
+          await docRef.update({
+            directCdnUrl,
+            directCdnUrlCachedAt: new Date()
+          });
+          memoryCache.details.delete(id);
+        }
+      }
     } else {
-      // 🔄 CACHE MISS PATH: Return immediately using rawUrl proxy token.
-      // The stream endpoint handles rawUrl resolution on first buffer request.
-      // Simultaneously, trigger a background dlink refresh so next request is instant.
-      console.log(`[Details API] 🔄 Cache MISS for video ${id}. Returning rawUrl proxy; background refresh started.`);
+      // 🔄 CACHE MISS PATH: Blockingly resolve the dlink to ensure the client gets a fresh, working play URL immediately
+      console.log(`[Details API] 🔄 Cache MISS for video ${id}. Blockingly resolving dlink & CDN URL...`);
+      try {
+        const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
+        freshDlink = resolved.parsedData?.dlink || '';
+        resolvedCookie = resolved.activeCookie || '';
+        const parsed = resolved.parsedData || {};
 
-      const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-      resolvedCookie = systemNdus || '';
+        if (freshDlink) {
+          // Proactively resolve the direct CDN URL too
+          directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
 
-      // NON-BLOCKING: Refresh dlink in background — does not delay this response
-      parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl })
-        .then((resolved) => {
-          const newDlink = resolved.parsedData?.dlink || '';
-          const newCookie = resolved.activeCookie || '';
-          const parsed = resolved.parsedData || {};
-          if (newDlink) {
-            docRef.update({
-              dlink: newDlink,
-              dlinkNdus: newCookie,
-              dlinkCachedAt: new Date(),
-              sign: parsed.sign || videoData.sign || '',
-              shareid: parsed.shareid || videoData.shareid || '',
-              uk: parsed.uk || videoData.uk || '',
-              timestamp: parsed.timestamp || videoData.timestamp || ''
-            })
-            .then(() => {
-              // Evict the stale document from the in-memory cache to force-reload next request
-              memoryCache.details.delete(id);
-            })
-            .catch(e => console.warn(`[Details API] Failed to persist cached dlink for ${id}:`, e.message));
-            console.log(`[Details API] ✅ Background dlink cached for video ${id}. Next visit will be instant.`);
-          }
-        })
-        .catch(e => console.warn(`[Details API] Background dlink refresh failed for ${id}:`, e.message));
+          await docRef.update({
+            dlink: freshDlink,
+            dlinkNdus: resolvedCookie,
+            dlinkCachedAt: new Date(),
+            directCdnUrl: directCdnUrl || "",
+            directCdnUrlCachedAt: directCdnUrl ? new Date() : null,
+            sign: parsed.sign || videoData.sign || '',
+            shareid: parsed.shareid || videoData.shareid || '',
+            uk: parsed.uk || videoData.uk || '',
+            timestamp: parsed.timestamp || videoData.timestamp || ''
+          });
+          memoryCache.details.delete(id);
+
+          cachedMeta = {
+            sign: parsed.sign || videoData.sign || '',
+            shareid: parsed.shareid || videoData.shareid || '',
+            uk: parsed.uk || videoData.uk || '',
+            timestamp: parsed.timestamp || videoData.timestamp || ''
+          };
+          console.log(`[Details API] ✅ Dlink & CDN URL resolved and cached in Firestore for video ${id}`);
+        }
+      } catch (parseErr) {
+        console.error(`[Details API] Blocking dlink resolution failed for video ${id}:`, parseErr.message);
+        // Fall back to returning rawUrl proxy token as absolute fallback
+        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+        resolvedCookie = systemNdus || '';
+      }
     }
 
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl, workerUrl);
@@ -1310,6 +1442,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink,
+      directCdnUrl: directCdnUrl || videoData.directCdnUrl || '',
       activeCookie: resolvedCookie,
       uk: cachedMeta.uk,
       shareid: cachedMeta.shareid,
