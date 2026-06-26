@@ -374,8 +374,9 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: finalThumbnailUrl,
-        // Primary: directCdnUrl (RAW CDN, no proxy hop). Fallback: dlink. Legacy: proxyStreamUrl.
-        streamUrl: directCdnUrl || proxyStreamUrl,
+        // streamUrl = worker proxy (global, always works)
+        // directCdnUrl = fast-path RAW CDN (may be region-locked, frontend tries first)
+        streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
         directCdnUrl: directCdnUrl,
@@ -1476,8 +1477,9 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-      // Primary: directCdnUrl (RAW CDN, no proxy hop). Fallback: dlink. Legacy: proxyStreamUrl.
-      streamUrl: directCdnUrl || videoData.directCdnUrl || proxyStreamUrl,
+      // streamUrl = worker proxy (global, always works)
+      // directCdnUrl = fast-path RAW CDN (may be region-locked, frontend tries first)
+      streamUrl: proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink,
       directCdnUrl: directCdnUrl || videoData.directCdnUrl || '',
