@@ -4,7 +4,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const https = require('https');
 const http = require('http');
-const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl, encryptStreamToken } = require('../utils/terabox');
+const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnailUrl, encryptStreamToken, transferShareFileViaProxy } = require('../utils/terabox');
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
@@ -1912,6 +1912,42 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
       freshParsed = resolved.parsedData;
       activeCookie = resolved.activeCookie;
+    }
+
+    // Resolve the Firestore Cookie ID for tracking
+    const allCookies = await getActiveCookies();
+    const cookieDoc = allCookies.find(c => c.value === activeCookie);
+    const cookieId = cookieDoc ? cookieDoc.id : 'default-cookie';
+
+    // Verify if already saved on the drive of this cookie
+    const isSavedForThisCookie = (
+      videoData.isSavedToDrive === true &&
+      videoData.savedCookieId === cookieId &&
+      videoData.shareid === freshParsed.shareid &&
+      videoData.fs_id === freshParsed.fs_id
+    );
+
+    if (!isSavedForThisCookie) {
+      console.log(`[HLS Playlist] File is not saved to active cookie drive (${cookieId}). Initiating transfer...`);
+      const workerUrl = selectWorkerUrl();
+      if (freshParsed.shareid && freshParsed.uk && freshParsed.fs_id) {
+        try {
+          await transferShareFileViaProxy(freshParsed.shareid, freshParsed.uk, freshParsed.fs_id, activeCookie, workerUrl);
+          
+          // Save transfer cache in Firestore
+          await docRef.update({
+            isSavedToDrive: true,
+            savedCookieId: cookieId,
+            savedAt: new Date()
+          });
+          
+          // Evict memoryCache to reflect updates
+          memoryCache.details.delete(id);
+          console.log(`[HLS Playlist] Successfully transferred file and updated Firestore cache.`);
+        } catch (transferErr) {
+          console.error(`[HLS Playlist] File transfer bypass failed:`, transferErr.message);
+        }
+      }
     }
 
     const host = req.get('host');
