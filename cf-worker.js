@@ -532,7 +532,7 @@ export default {
 
     const reqUrl    = new URL(request.url);
     const mode      = reqUrl.searchParams.get("mode");
-    const secretKey = env.STREAM_SECRET_KEY || "default_secret_key_change_me_!";
+    const secretKey = env.STREAM_SECRET_KEY || "JupiterBaniaSecure472Key";
 
     // Verify signature for un-tokenized admin/backend endpoints
     if (mode === "test_html" || mode === "resolve_download" || mode === "resolve" || mode === "transfer") {
