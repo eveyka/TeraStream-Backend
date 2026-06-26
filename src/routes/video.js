@@ -327,19 +327,17 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, parsedData.dlink, activeCookie, parsedData.title, videoId, url, workerUrl);
     const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${videoId}`;
 
-    // Proactively resolve direct CDN URL in background to prevent blocking the parse response
+    // Blockingly resolve direct CDN URL to ensure the client gets maximum speed playback immediately
+    let directCdnUrl = '';
     if (parsedData.dlink) {
-      console.log(`[Parse API] Resolving direct CDN URL in background for video ${videoId}...`);
-      resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl)
-        .then(async (resolvedCdn) => {
-          if (resolvedCdn) {
-            await db.collection('videos').doc(videoId).set({
-              directCdnUrl: resolvedCdn,
-              directCdnUrlCachedAt: new Date()
-            }, { merge: true }).catch(e => console.error('[Parse API] Failed to save background direct CDN URL:', e.message));
-          }
-        })
-        .catch(e => console.warn('[Parse API] Background direct CDN URL resolution failed:', e.message));
+      console.log(`[Parse API] ⚡ Blockingly resolving direct CDN URL for video ${videoId}...`);
+      directCdnUrl = await resolveDirectCdnUrl(parsedData.dlink, activeCookie, workerUrl);
+      if (directCdnUrl) {
+        await db.collection('videos').doc(videoId).set({
+          directCdnUrl: directCdnUrl,
+          directCdnUrlCachedAt: new Date()
+        }, { merge: true }).catch(e => console.error('[Parse API] Failed to save direct CDN URL:', e.message));
+      }
     }
 
     // Upload thumbnail immediately to Cloudflare R2
@@ -376,7 +374,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         title: parsedData.title,
         size: parsedData.size,
         thumbnail: finalThumbnailUrl,
-        streamUrl: proxyStreamUrl,
+        // Primary: directCdnUrl (RAW CDN, no proxy hop). Fallback: dlink. Legacy: proxyStreamUrl.
+        streamUrl: directCdnUrl || proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
         directCdnUrl: directCdnUrl,
@@ -862,7 +861,22 @@ router.post('/play', checkAuth(false), async (req, res) => {
 
   try {
     const videoRef = db.collection('videos').doc(videoId);
-    const videoDoc = await videoRef.get();
+    
+    // Use in-memory cache first to avoid Firestore read if video is already known
+    const cachedVideoEntry = memoryCache.details.get(videoId);
+    let videoDoc = null;
+    let videoDocExists = false;
+    let videoData = cachedVideoEntry?.data || null;
+    
+    if (!videoData) {
+      videoDoc = await videoRef.get();
+      videoDocExists = videoDoc.exists;
+      if (videoDocExists) {
+        videoData = videoDoc.data();
+      }
+    } else {
+      videoDocExists = true;
+    }
     
     const host = req.get('host');
     const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
@@ -871,7 +885,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
     let earnedCoin = false;
     let newCoinCount = null;
 
-    if (!videoDoc.exists) {
+    if (!videoDocExists) {
       // Create and save the video document in Firestore upon its very first play
       if (!rawUrl || !title) {
         return res.status(400).json({ 
@@ -924,7 +938,6 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }
     } else {
       // Increment views count in video doc
-      const videoData = videoDoc.data();
       const currentViews = videoData.viewsCount || 0;
       const updates = { viewsCount: currentViews + 1 };
       
@@ -972,12 +985,16 @@ router.post('/play', checkAuth(false), async (req, res) => {
       memoryCache.details.delete(videoId);
     }
 
-    // If user is logged in (not guest), save/update history
+    // If user is logged in (not guest), save/update history and stats in a single batch
     if (req.user && req.user.uid !== 'guest') {
       const historyId = `${req.user.uid}_${videoId}`;
       const historyRef = db.collection('history').doc(historyId);
+      const userRef = db.collection('users').doc(req.user.uid);
       
-      await historyRef.set({
+      // Fetch user doc once for both stats and limitUsage
+      const userDoc = await userRef.get();
+      
+      const historyWrite = historyRef.set({
         id: historyId,
         uid: req.user.uid,
         videoId,
@@ -987,24 +1004,28 @@ router.post('/play', checkAuth(false), async (req, res) => {
       }, { merge: true });
 
       // Update user statistics
-      const userRef = db.collection('users').doc(req.user.uid);
-      const userDoc = await userRef.get();
+      let statsWrite = Promise.resolve();
       if (userDoc.exists) {
-        const stats = userDoc.data().stats || { streamsCount: 0, downloadsCount: 0 };
+        const userData = userDoc.data();
+        const stats = userData.stats || { streamsCount: 0, downloadsCount: 0 };
         stats.streamsCount += 1;
-        await userRef.update({ stats });
+        statsWrite = userRef.update({ stats });
       }
+
+      await Promise.all([historyWrite, statsWrite]);
     }
 
     // Increment limit usage on successful stream track
     await incrementLimit(req.user, videoId, req.ip);
     await incrementStat('totalStreams', 1);
 
+    // Fetch updated limitUsage for the response
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
-      const userDoc = await db.collection('users').doc(req.user.uid).get();
-      if (userDoc.exists) {
-        updatedLimitUsage = userDoc.data().limitUsage || null;
+      // Re-read user to get updated limitUsage (after incrementLimit may have modified it)
+      const freshUserDoc = await db.collection('users').doc(req.user.uid).get();
+      if (freshUserDoc.exists) {
+        updatedLimitUsage = freshUserDoc.data().limitUsage || null;
       }
     }
 
@@ -1311,7 +1332,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     let videoData = null;
     const cachedEntry = memoryCache.details.get(id);
 
-    if (cachedEntry && (now - cachedEntry.timestamp < 10 * 60 * 1000)) { // 10 minutes TTL
+    if (cachedEntry && (now - cachedEntry.timestamp < 30 * 60 * 1000)) { // 30 minutes TTL
       videoData = cachedEntry.data;
     } else {
       const doc = await docRef.get();
@@ -1388,19 +1409,16 @@ router.get('/details', checkAuth(false), async (req, res) => {
         directCdnUrl = videoData.directCdnUrl;
         console.log(`[Details API] ⚡ Cache HIT for directCdnUrl for video ${id}`);
       } else {
-        // Resolve directCdnUrl in background to prevent blocking the API response
-        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Resolving in background...`);
-        resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl)
-          .then(async (resolvedCdn) => {
-            if (resolvedCdn) {
-              await docRef.update({
-                directCdnUrl: resolvedCdn,
-                directCdnUrlCachedAt: new Date()
-              }).catch(e => console.error('[Details API] Failed to update direct CDN URL:', e.message));
-              memoryCache.details.delete(id);
-            }
-          })
-          .catch(e => console.warn('[Details API] Background direct CDN URL resolution failed:', e.message));
+        // Blockingly resolve direct CDN URL to ensure the client gets maximum speed playback immediately
+        console.log(`[Details API] dlink is fresh but directCdnUrl is stale/missing. Blockingly resolving...`);
+        directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
+        if (directCdnUrl) {
+          await docRef.update({
+            directCdnUrl: directCdnUrl,
+            directCdnUrlCachedAt: new Date()
+          }).catch(e => console.error('[Details API] Failed to update direct CDN URL:', e.message));
+          memoryCache.details.delete(id);
+        }
       }
     } else {
       // 🔄 CACHE MISS PATH: Blockingly resolve the dlink to ensure the client gets a fresh, working play URL immediately
@@ -1412,20 +1430,11 @@ router.get('/details', checkAuth(false), async (req, res) => {
         const parsed = resolved.parsedData || {};
 
         if (freshDlink) {
-          // Resolve directCdnUrl in background to prevent blocking the API response
-          resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl)
-            .then(async (resolvedCdn) => {
-              if (resolvedCdn) {
-                await docRef.update({
-                  directCdnUrl: resolvedCdn,
-                  directCdnUrlCachedAt: new Date()
-                }).catch(e => console.error('[Details API] Failed to update direct CDN URL on cache miss:', e.message));
-                memoryCache.details.delete(id);
-              }
-            })
-            .catch(e => console.warn('[Details API] Background direct CDN URL resolution failed:', e.message));
+          // Blockingly resolve direct CDN URL for max speed
+          console.log(`[Details API] Blockingly resolving direct CDN URL on cache miss...`);
+          directCdnUrl = await resolveDirectCdnUrl(freshDlink, resolvedCookie, workerUrl);
 
-          await docRef.update({
+          const updatePayload = {
             dlink: freshDlink,
             dlinkNdus: resolvedCookie,
             dlinkCachedAt: new Date(),
@@ -1433,7 +1442,14 @@ router.get('/details', checkAuth(false), async (req, res) => {
             shareid: parsed.shareid || videoData.shareid || '',
             uk: parsed.uk || videoData.uk || '',
             timestamp: parsed.timestamp || videoData.timestamp || ''
-          });
+          };
+
+          if (directCdnUrl) {
+            updatePayload.directCdnUrl = directCdnUrl;
+            updatePayload.directCdnUrlCachedAt = new Date();
+          }
+
+          await docRef.update(updatePayload).catch(e => console.error('[Details API] Failed to update video data on cache miss:', e.message));
           memoryCache.details.delete(id);
 
           cachedMeta = {
@@ -1442,7 +1458,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
             uk: parsed.uk || videoData.uk || '',
             timestamp: parsed.timestamp || videoData.timestamp || ''
           };
-          console.log(`[Details API] ✅ Dlink resolved and cached in Firestore for video ${id} (CDN URL resolving in background)`);
+          console.log(`[Details API] ✅ Dlink and CDN URL resolved and cached in Firestore for video ${id}`);
         }
       } catch (parseErr) {
         console.error(`[Details API] Blocking dlink resolution failed for video ${id}:`, parseErr.message);
@@ -1460,7 +1476,8 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const runtimeVideoData = {
       ...videoData,
       thumbnail: videoData.thumbnail || buildThumbnailUrl(protocol, host, id),
-      streamUrl: proxyStreamUrl,
+      // Primary: directCdnUrl (RAW CDN, no proxy hop). Fallback: dlink. Legacy: proxyStreamUrl.
+      streamUrl: directCdnUrl || videoData.directCdnUrl || proxyStreamUrl,
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink,
       directCdnUrl: directCdnUrl || videoData.directCdnUrl || '',
