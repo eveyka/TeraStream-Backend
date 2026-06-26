@@ -897,6 +897,21 @@ export default {
         const clientRange = request.headers.get("Range");
         if (clientRange) hlsHeaders.set("Range", clientRange);
 
+        // HLS Segment Caching on Cloudflare Edge to prevent repeated TeraBox fetches
+        const cache = caches.default;
+        const cacheKey = new Request(request.url);
+        if (fileName === "segment.ts") {
+          try {
+            const cachedRes = await cache.match(cacheKey);
+            if (cachedRes) {
+              console.log(`[Worker Cache] HIT for segment: ${fileName}`);
+              return cachedRes;
+            }
+          } catch (cacheErr) {
+            console.warn(`[Worker Cache] Match error:`, cacheErr.message);
+          }
+        }
+
         const response = await fetch(dlink, {
           headers: hlsHeaders,
           redirect: "follow"
@@ -906,6 +921,16 @@ export default {
         Object.entries(corsHeaders()).forEach(([k, v]) => rh.set(k, v));
         if (fileName === "segment.ts") {
           rh.set("content-type", "video/mp2t");
+          rh.set("Cache-Control", "public, max-age=3600"); // Cache segments for 1 hour
+          
+          if (response.ok) {
+            try {
+              const cacheResponse = new Response(response.clone().body, { status: response.status, headers: rh });
+              ctx.waitUntil(cache.put(cacheKey, cacheResponse));
+            } catch (cachePutErr) {
+              console.warn(`[Worker Cache] Save error:`, cachePutErr.message);
+            }
+          }
         } else {
           rh.set("content-type", "application/x-mpegURL");
         }

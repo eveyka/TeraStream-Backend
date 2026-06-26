@@ -1434,7 +1434,9 @@ router.get('/details', checkAuth(false), async (req, res) => {
     }
 
     const proxyStreamUrl = buildProxyStreamUrl(protocol, host, freshDlink || rawUrl, resolvedCookie, videoData.title, id, rawUrl, workerUrl);
-    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}`;
+    const streamTokenMatch = proxyStreamUrl.match(/[?&]token=([^&]+)/);
+    const streamToken = streamTokenMatch ? streamTokenMatch[1] : '';
+    const hlsMasterUrl = `${protocol}://${host}/api/video/hls/master/${id}${streamToken ? `?token=${streamToken}` : ''}`;
 
     const runtimeVideoData = {
       ...videoData,
@@ -1819,6 +1821,7 @@ router.get('/resolve-internal', async (req, res) => {
 // HLS Master Playlist Route
 router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
   const { id } = req.params;
+  const { token } = req.query;
   try {
     let exists = false;
     const cachedEntry = memoryCache.details.get(id);
@@ -1839,7 +1842,7 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const masterPlaylist = generateMasterPlaylist(protocol, host, id);
+    const masterPlaylist = generateMasterPlaylist(protocol, host, id, token);
 
     res.setHeader('Content-Type', 'application/x-mpegURL');
     res.setHeader('Cache-Control', 'public, max-age=600'); // Cache master playlist for 10 min
@@ -1853,7 +1856,7 @@ router.get('/hls/master/:id', checkAuth(false), async (req, res) => {
 
 // HLS Quality-Specific Sub-Playlist Route
 router.get('/hls/playlist', checkAuth(false), async (req, res) => {
-  const { id, quality } = req.query;
+  const { id, quality, token } = req.query;
   if (!id || !quality) {
     return res.status(400).send('#EXTM3U\n#ERROR: Missing id or quality parameter');
   }
@@ -1872,8 +1875,23 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       videoData = videoDoc.data();
       memoryCache.details.set(id, { data: videoData, timestamp: Date.now() });
     }
-    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+    
+    // Extract ndus from token if present, otherwise fallback to checkAuth user
+    let activeCookie = '';
+    if (token) {
+      try {
+        const decryptedPayload = decryptStreamToken(token);
+        const parsedToken = JSON.parse(decryptedPayload);
+        activeCookie = parsedToken.ndus || '';
+      } catch (tokenErr) {
+        console.warn(`[HLS Playlist] Failed to decrypt token:`, tokenErr.message);
+      }
+    }
+
+    if (!activeCookie) {
+      const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+      activeCookie = req.headers['x-terabox-cookie'] || systemNdus || '';
+    }
 
     // Check if we have fresh cached metadata needed for HLS (within 2-hour safety window)
     const DLINK_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -1894,7 +1912,6 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     );
 
     let freshParsed = null;
-    let activeCookie = activeNdus;
 
     if (hasFreshCachedMetadata) {
       console.log(`[HLS Playlist] ⚡ Cache HIT for video ${id} (age: ${Math.round(cachedDlinkAge / 60000)}min). Generating sub-playlist instantly.`);
@@ -1906,10 +1923,12 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
         sign: videoData.sign,
         timestamp: videoData.timestamp
       };
-      activeCookie = videoData.dlinkNdus || activeNdus;
+      if (videoData.dlinkNdus) {
+        activeCookie = videoData.dlinkNdus;
+      }
     } else {
       console.log(`[HLS Playlist] 🔄 Cache MISS or expired for video ${id}. Resolving via TeraBox API...`);
-      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+      const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeCookie);
       freshParsed = resolved.parsedData;
       activeCookie = resolved.activeCookie;
     }
