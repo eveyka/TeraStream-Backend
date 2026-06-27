@@ -30,7 +30,12 @@ async function getActiveCookies() {
     const snapshot = await db.collection('cookies').where('status', '==', 'active').get();
     const list = [];
     snapshot.forEach(doc => {
-      list.push({ id: doc.id, ...doc.data() });
+      const data = doc.data();
+      list.push({ 
+        id: doc.id, 
+        ...data,
+        serverName: data.serverName || data.name || 'Server 01'
+      });
     });
     cachedActiveCookies = list;
     cacheExpiry = now + 24 * 60 * 60 * 1000; // Cache for 24 hours (cleared instantly on cookie mutation)
@@ -562,7 +567,12 @@ router.get('/cookies', async (req, res) => {
     const snapshot = await db.collection('cookies').get();
     const list = [];
     snapshot.forEach(doc => {
-      list.push({ id: doc.id, ...doc.data() }); // include doc.id for tier toggle
+      const data = doc.data();
+      list.push({ 
+        id: doc.id, 
+        ...data, 
+        serverName: data.serverName || data.name || 'Server 01'
+      });
     });
     // Sort by name
     list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -575,7 +585,7 @@ router.get('/cookies', async (req, res) => {
 // 10. POST /api/admin/cookies
 // Add a new cookie
 router.post('/cookies', async (req, res) => {
-  const { name, value, tier, email, password } = req.body;
+  const { name, value, tier, email, password, serverName } = req.body;
   if (!name || !name.trim() || !value || !value.trim()) {
     return res.status(400).json({ status: 'error', message: 'Name and Cookie Value are required.' });
   }
@@ -589,6 +599,7 @@ router.post('/cookies', async (req, res) => {
       id: cookieId,
       name: name.trim(),
       value: value.trim(),
+      serverName: serverName ? serverName.trim() : name.trim(), // Store server name field
       tier: cookieTier,            // ⭐ Store tier in Firestore
       email: email ? email.trim() : '',
       password: password ? password.trim() : '',
@@ -612,7 +623,7 @@ router.post('/cookies', async (req, res) => {
 // Update a cookie's details (or reactivate/fix it)
 router.put('/cookies/:id', async (req, res) => {
   const { id } = req.params;
-  const { name, value, status, tier, email, password } = req.body;
+  const { name, value, status, tier, email, password, serverName } = req.body;
 
   try {
     const docRef = db.collection('cookies').doc(id);
@@ -625,6 +636,7 @@ router.put('/cookies/:id', async (req, res) => {
     if (name !== undefined) updates.name = name.trim();
     if (email !== undefined) updates.email = email.trim();
     if (password !== undefined) updates.password = password.trim();
+    if (serverName !== undefined) updates.serverName = serverName.trim();
     if (value !== undefined) {
       updates.value = value.trim();
       updates.failCount = 0;

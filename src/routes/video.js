@@ -189,7 +189,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         console.error(`[Cookies] Failed to update success stats for ${selectedCookie.name}:`, e.message);
       });
 
-      return { parsedData, activeCookie: selectedCookie.value };
+      return { parsedData, activeCookie: selectedCookie.value, activeCookieServerName: selectedCookie.serverName || selectedCookie.name || 'Server 01' };
     } catch (err) {
       console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
       lastError = err;
@@ -1204,6 +1204,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
     
     let freshDlink = "";
     let resolvedCookie = activeNdus;
+    let activeCookieServerName = "Server 01";
     let freshParsed = null;
     const workerUrl = selectWorkerUrl();
     try {
@@ -1215,6 +1216,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
       resolvedCookie = resolved.activeCookie || activeNdus;
+      activeCookieServerName = resolved.activeCookieServerName || "Server 01";
     } catch (parseErr) {
       console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);
     }
@@ -1230,6 +1232,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       hlsMasterUrl: hlsMasterUrl,
       dlink: freshDlink, // return resolved direct link for downloader or native players
       activeCookie: resolvedCookie,
+      activeCookieServerName: activeCookieServerName,
       uk: freshParsed ? (freshParsed.uk || "") : "",
       shareid: freshParsed ? (freshParsed.shareid || "") : "",
       sign: freshParsed ? (freshParsed.sign || "") : "",
