@@ -154,7 +154,15 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   // ── Build candidate list: premium cookies first, then normal fallback ──
   const primaryPool  = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'premium');
   const fallbackPool = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'normal');
-  const candidates = [...primaryPool, ...fallbackPool];
+  
+  let candidates = [...primaryPool, ...fallbackPool];
+  if (options.skipCookie) {
+    console.log(`[Cookies] Skipping requested slow/current cookie: "${options.skipCookie.substring(0, 15)}..."`);
+    const filtered = candidates.filter(c => c.value !== options.skipCookie);
+    if (filtered.length > 0) {
+      candidates = filtered;
+    }
+  }
 
   let lastError = new Error("No active cookies succeeded to parse the link.");
   const maxAttempts = Math.min(candidates.length, 5); // Try up to 5 cookies max to prevent high latency
@@ -1155,7 +1163,7 @@ router.delete('/downloads/:id', checkAuth(true), async (req, res) => {
 // 5. GET /api/video/details
 // Fetch video info from the system and generate a streaming URL using the Raw URL directly (bypassing DB cached link)
 router.get('/details', checkAuth(false), async (req, res) => {
-  const { id, forceRefresh } = req.query;
+  const { id, forceRefresh, skipCookie } = req.query;
   if (!id) return res.status(400).json({ status: 'error', message: 'id is required' });
 
   try {
@@ -1192,14 +1200,18 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
-    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh})`);
+    console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh}, skipCookie: ${skipCookie})`);
     
     let freshDlink = "";
     let resolvedCookie = activeNdus;
     let freshParsed = null;
     const workerUrl = selectWorkerUrl();
     try {
-      const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { forceRefresh: forceRefresh === 'true', workerUrl });
+      const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user, { 
+        forceRefresh: forceRefresh === 'true', 
+        skipCookie: skipCookie,
+        workerUrl 
+      });
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
       resolvedCookie = resolved.activeCookie || activeNdus;
