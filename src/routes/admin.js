@@ -68,15 +68,15 @@ function pickFromPool(pool) {
  * Returns: { value: string, tier: string, cookieId: string }
  */
 async function selectCookieForUser(user) {
-  const isPremium = user?.plan === 'premium' || user?.role === 'premium' || user?.role === 'admin';
-  const primaryTier   = isPremium ? 'premium' : 'normal';
-  const fallbackTier  = isPremium ? 'normal'  : 'premium';
+  // Always prioritize premium cookies first, falling back to normal cookies only when premium is empty.
+  const primaryTier   = 'premium';
+  const fallbackTier  = 'normal';
 
   // 1st choice: primary tier
   const primaryPool = await getCookiesByTier(primaryTier);
   const primaryPick = pickFromPool(primaryPool);
   if (primaryPick) {
-    console.log(`[Cookies] Selected ${primaryTier} cookie "${primaryPick.name || primaryPick.id}" for ${isPremium ? 'premium' : 'normal'} user`);
+    console.log(`[Cookies] Selected ${primaryTier} cookie "${primaryPick.name || primaryPick.id}"`);
     return { value: primaryPick.value, tier: primaryTier, cookieId: primaryPick.id };
   }
 
