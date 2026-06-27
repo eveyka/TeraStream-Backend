@@ -189,7 +189,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         console.error(`[Cookies] Failed to update success stats for ${selectedCookie.name}:`, e.message);
       });
 
-      return { parsedData, activeCookie: selectedCookie.value, activeCookieServerName: selectedCookie.serverName || selectedCookie.name || 'Server 01' };
+      return { parsedData, activeCookie: selectedCookie.value, activeCookieServerName: selectedCookie.serverName || 'Server 01' };
     } catch (err) {
       console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
       lastError = err;
