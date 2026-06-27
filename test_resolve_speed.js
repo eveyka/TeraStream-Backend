@@ -1,5 +1,5 @@
-const { parseTeraBoxLink } = require('./src/utils/terabox');
 require('dotenv').config();
+const { parseTeraBoxLink } = require('./src/utils/terabox');
 
 async function run() {
   const url = "https://terabox.com/s/19qoxWdM4yNhAt8qdVMdSVA";

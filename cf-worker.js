@@ -385,11 +385,10 @@ async function resolveShareLink(shorturl, ndus) {
   let listData = null;
   let successDomain = "www.1024tera.com";
 
-  // Step 1: Call share/list using rotated domains with Mobile headers
-  for (const domain of domains) {
+  const fetchFromDomain = async (domain) => {
     const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
     try {
-      console.log(`[Worker] Fetching list from: ${domain}`);
+      console.log(`[Worker] Parallel fetch attempt from: ${domain}`);
       const listRes = await fetch(listUrl, {
         headers: {
           "User-Agent": UA,
@@ -398,20 +397,27 @@ async function resolveShareLink(shorturl, ndus) {
           "Accept": "application/json",
           "Referer": `https://${domain}/`
         },
-        signal: AbortSignal.timeout(4000)
+        signal: AbortSignal.timeout(5000)
       });
       const data = await listRes.json();
       if (data && (data.errno ?? data.code ?? -1) === 0) {
-        listData = data;
-        successDomain = domain;
-        console.log(`[Worker] Successful list fetch from domain: ${domain}`);
-        break;
-      } else {
-        console.warn(`[Worker] Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
+        console.log(`[Worker] Parallel list fetch SUCCESS from: ${domain}`);
+        return { data, domain };
       }
+      throw new Error(`Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
     } catch (err) {
-      console.warn(`[Worker] Failed to fetch list from domain ${domain}:`, err.message);
+      console.warn(`[Worker] Parallel list fetch failed for ${domain}:`, err.message);
+      throw err;
     }
+  };
+
+  try {
+    const promises = domains.map(fetchFromDomain);
+    const result = await Promise.any(promises);
+    listData = result.data;
+    successDomain = result.domain;
+  } catch (err) {
+    console.error("[Worker] All domains failed to fetch list in parallel:", err.errors || err.message);
   }
 
   // Fallback to legacy proxy if list fetch failed on all domains

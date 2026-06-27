@@ -166,13 +166,12 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA) {
   let listData = null;
   let successDomain = "www.1024tera.com";
   
-  // Directly fetch share list using mobile app parameters and headers
-  for (const domain of domains) {
+  const fetchFromDomain = async (domain) => {
     const listUrl = `https://${domain}/share/list?app_id=250528&shorturl=${shorturl}&root=1&page=1&num=20&by=name&order=asc`;
     try {
-      console.log(`[Parser] Attempting list fetch from: ${domain}`);
+      console.log(`[Parser] Parallel fetch attempt from: ${domain}`);
       const listRes = await axios.get(listUrl, {
-        timeout: 4000,
+        timeout: 5000,
         headers: { 
           "User-Agent": "TeraBox/3.29.1.1 (Linux; Android 13; Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/111.0.5563.116 Mobile Safari/537.36", 
           "Cookie": cookieStr, 
@@ -183,15 +182,23 @@ async function fetchMetadataLocally(shorturl, cookieStr, UA) {
       });
       const data = listRes.data;
       if (data && (data.errno ?? data.code ?? -1) === 0) {
-        listData = data;
-        successDomain = domain;
-        console.log(`[Parser] List fetch SUCCESS from domain: ${domain}`);
-        break;
+        console.log(`[Parser] Parallel fetch SUCCESS from: ${domain}`);
+        return { data, domain };
       }
-      console.warn(`[Parser] Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
-    } catch (htmlErr) {
-      console.warn(`[Parser] Failed to fetch list from domain ${domain}: ${htmlErr.message}`);
+      throw new Error(`Domain ${domain} returned error: ${data?.errmsg || 'errno != 0'}`);
+    } catch (err) {
+      console.warn(`[Parser] Parallel fetch failed for ${domain}: ${err.message}`);
+      throw err;
     }
+  };
+
+  try {
+    const promises = domains.map(fetchFromDomain);
+    const result = await Promise.any(promises);
+    listData = result.data;
+    successDomain = result.domain;
+  } catch (err) {
+    console.error(`[Parser] All domains failed in parallel. Rejections:`, err.errors || err.message);
   }
 
   if (!listData) {
