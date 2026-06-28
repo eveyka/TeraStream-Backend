@@ -14,10 +14,10 @@ const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl }
 const { checkLimit, incrementLimit } = require('../utils/limits');
 
 // ─── Server-level result caches (reduces repeated expensive Firestore reads) ───
-// Trending cache — 500-doc fetch, valid for 10 minutes
+// Trending cache — 100-doc fetch, valid for 24 hours (refreshes once a day)
 let _trendingCache = null;
 let _trendingCacheTs = 0;
-const TRENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const TRENDING_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (1 day)
 
 // ForYou cache — 200-doc fetch, valid for 10 minutes
 let _forYouCache = null;
@@ -1485,10 +1485,10 @@ router.get('/search', checkAuth(false), async (req, res) => {
           console.log('[VideoCache] Serving trending from cache (no Firestore read).');
           sortedTrending = _trendingCache;
         } else {
-          console.log('[VideoCache] Trending cache miss — fetching 500 docs from Firestore.');
+          console.log('[VideoCache] Trending cache miss — fetching 100 docs from Firestore (1x per day).');
           const snapshot = await db.collection('videos')
             .orderBy('viewsCount', 'desc')
-            .limit(500)
+            .limit(100)
             .get();
 
           let rawList = [];
