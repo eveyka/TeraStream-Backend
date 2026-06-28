@@ -895,7 +895,15 @@ router.post('/play', checkAuth(false), async (req, res) => {
         if (userDoc.exists) {
           const currentCoins = userDoc.data().coins || 0;
           newCoinCount = currentCoins + 1;
-          await userRef.update({ coins: newCoinCount });
+          await userRef.update({
+            coins: newCoinCount,
+            coinHistory: admin.firestore.FieldValue.arrayUnion({
+              type: 'earn_video',
+              amount: 1,
+              videoTitle: title || 'New TeraBox Video',
+              timestamp: new Date()
+            })
+          });
           earnedCoin = true;
           console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}. New balance: ${newCoinCount} coins.`);
         }
@@ -923,7 +931,15 @@ router.post('/play', checkAuth(false), async (req, res) => {
             if (userDoc.exists) {
               const currentCoins = userDoc.data().coins || 0;
               newCoinCount = currentCoins + 1;
-              await userRef.update({ coins: newCoinCount });
+              await userRef.update({
+                coins: newCoinCount,
+                coinHistory: admin.firestore.FieldValue.arrayUnion({
+                  type: 'earn_video',
+                  amount: 1,
+                  videoTitle: videoData.title || 'New TeraBox Video',
+                  timestamp: new Date()
+                })
+              });
               earnedCoin = true;
               console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first watch of new video ${videoId}.`);
             }

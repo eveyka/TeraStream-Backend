@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const axios = require('axios');
 const crypto = require('crypto');
-const { db } = require('../config/firebase');
+const { db, admin } = require('../config/firebase');
 const { checkAuth } = require('../middleware/auth');
 
 // Helper to parse Firestore Timestamp / serialized Timestamp / string / Date objects
@@ -455,7 +455,13 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
     await userRef.update({
       role: 'premium',
       coins: newCoins,
-      premiumPlan: premiumPlan
+      premiumPlan: premiumPlan,
+      coinHistory: admin.firestore.FieldValue.arrayUnion({
+        type: 'claim',
+        amount: requiredCoins,
+        planName: planName,
+        timestamp: new Date()
+      })
     });
 
     const updatedDoc = await userRef.get();
@@ -522,6 +528,11 @@ router.post('/claim-ad-reward', checkAuth(true), async (req, res) => {
       currentCoins += coinsRewardAmount;
       coinsEarned = coinsRewardAmount;
       rewarded = true;
+      updates.coinHistory = admin.firestore.FieldValue.arrayUnion({
+        type: 'earn_ad',
+        amount: coinsRewardAmount,
+        timestamp: new Date()
+      });
     }
 
     await userRef.update(updates);
