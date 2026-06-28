@@ -7,16 +7,20 @@ const ENCRYPTION_KEY = crypto.createHash('sha256').update(SECRET).digest(); // E
 const IV_LENGTH = 16; // 16 bytes IV
 
 const metadataCache = new Map();
+const dlinkCache = new Map(); // ⚡ Short-term dlink cache (5 min TTL) — avoids repeated CF Worker calls
 
-// Periodic cleanup of expired metadataCache (every 10 minutes)
+const DLINK_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+// Periodic cleanup of expired caches (every 5 minutes)
 setInterval(() => {
   const now = Date.now();
   for (const [key, val] of metadataCache.entries()) {
-    if (now > val.expiry) {
-      metadataCache.delete(key);
-    }
+    if (now > val.expiry) metadataCache.delete(key);
   }
-}, 10 * 60 * 1000);
+  for (const [key, val] of dlinkCache.entries()) {
+    if (now > val.expiry) dlinkCache.delete(key);
+  }
+}, 5 * 60 * 1000);
 
 /**
  * Extracts the shorturl token from a TeraBox share link.
@@ -477,7 +481,15 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   if (options.forceRefresh) {
     console.log(`[Parser Cache] Bypassing and clearing metadata cache for shorturl: ${shorturl} due to forceRefresh`);
     metadataCache.delete(cacheKey);
+    dlinkCache.delete(cacheKey); // also clear dlink cache on forceRefresh
   } else {
+    // ⚡ DLINK CACHE: If dlink was resolved within last 5 min, serve instantly (0 network calls!)
+    const cachedDlink = dlinkCache.get(cacheKey);
+    if (cachedDlink && Date.now() < cachedDlink.expiry) {
+      console.log(`[Parser Cache] ⚡ dlink cache HIT for ${shorturl} — skipping resolution entirely!`);
+      return cachedDlink.data;
+    }
+
     const cachedMeta = metadataCache.get(cacheKey);
     if (cachedMeta && Date.now() < cachedMeta.expiry) {
       console.log(`[Parser Cache] Hit metadata cache for shorturl: ${shorturl}`);
@@ -528,10 +540,12 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
       if (metadata.timestamp) result.timestamp = metadata.timestamp;
     }
     
-    // Cache for future requests (do NOT cache the dynamic dlink)
+    // Cache for future requests (do NOT cache the dynamic dlink in metadataCache, but DO in dlinkCache short-term)
     const cacheData = { ...result };
     delete cacheData.dlink;
     metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
+    // ⚡ Cache the full result incl. dlink for 5 min so repeat opens are instant
+    dlinkCache.set(cacheKey, { data: result, expiry: Date.now() + DLINK_TTL_MS });
     return result;
   }
 
@@ -539,7 +553,11 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   let localResolveError = null;
   if (metadata) {
     try {
-      return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      const strat2Result = await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      if (strat2Result.dlink) {
+        dlinkCache.set(cacheKey, { data: strat2Result, expiry: Date.now() + DLINK_TTL_MS });
+      }
+      return strat2Result;
     } catch (err) {
       console.warn(`[Parser] Cached metadata resolution failed: ${err.message}. Trying legacy proxy fallback...`);
       localResolveError = err;
@@ -553,7 +571,11 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
       delete cacheData.file_dlink;
       metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
 
-      return await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      const strat2bResult = await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      if (strat2bResult.dlink) {
+        dlinkCache.set(cacheKey, { data: strat2bResult, expiry: Date.now() + DLINK_TTL_MS });
+      }
+      return strat2bResult;
     } catch (err) {
       console.warn(`[Parser] Local metadata fetch/resolution failed: ${err.message}. Trying legacy proxy fallback...`);
       localResolveError = err;
@@ -587,7 +609,8 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
       file_dlink: null
     };
     metadataCache.set(cacheKey, { data: legacyMetadata, expiry: Date.now() + 60 * 60 * 1000 });
-    
+    // ⚡ Also cache full result with dlink for 5 min
+    dlinkCache.set(cacheKey, { data: result, expiry: Date.now() + DLINK_TTL_MS });
     return result;
   } catch (proxyErr) {
     console.error(`[Parser] All strategies failed. Last error:`, proxyErr.message);
