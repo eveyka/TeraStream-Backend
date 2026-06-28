@@ -227,19 +227,44 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     })();
   };
 
-  // ── Phase 1: Try ALL premium cookies (random rotation) ────────────────────
-  const maxPremiumAttempts = Math.min(premiumCandidates.length, 5);
-  for (let i = 0; i < maxPremiumAttempts; i++) {
+  // ── Phase 1: Parallel Race — 2 random premium cookies simultaneously ───────
+  // Both race at the same time; first to succeed wins. This halves latency when
+  // one server is slow or overloaded. Losers' failures are tracked asynchronously.
+  if (premiumCandidates.length >= 2) {
+    const [racerA, racerB] = premiumCandidates.slice(0, 2);
+    console.log(`[Cookies] ⚡ Parallel race: "${racerA.name}" vs "${racerB.name}"`);
+
     try {
-      return await tryCookie(premiumCandidates[i], `Premium [${i + 1}/${maxPremiumAttempts}]`);
+      const winner = await Promise.any([
+        tryCookie(racerA, 'Race-A [parallel]'),
+        tryCookie(racerB, 'Race-B [parallel]')
+      ]);
+      console.log(`[Cookies] ✅ Parallel race winner: server "${winner.activeCookieServerName}"`);
+      return winner;
+    } catch (aggErr) {
+      // AggregateError — both racers failed, record both failures
+      const errs = aggErr.errors || [];
+      console.warn(`[Cookies] Both parallel racers failed. Errors: ${errs.map(e => e?.message).join(' | ')}`);
+      recordFailure(racerA, errs[0] || new Error('Parallel race failed'));
+      recordFailure(racerB, errs[1] || new Error('Parallel race failed'));
+    }
+  }
+
+  // ── Phase 1b: Single premium cookie (if only 1 available, or both above failed) ──
+  // Skip the first 2 (already raced), try remaining premium cookies sequentially
+  const remainingPremium = premiumCandidates.slice(premiumCandidates.length >= 2 ? 2 : 0);
+  const maxRemainingAttempts = Math.min(remainingPremium.length, 3);
+  for (let i = 0; i < maxRemainingAttempts; i++) {
+    try {
+      return await tryCookie(remainingPremium[i], `Premium sequential [${i + 1}/${maxRemainingAttempts}]`);
     } catch (err) {
-      recordFailure(premiumCandidates[i], err);
+      recordFailure(remainingPremium[i], err);
     }
   }
 
   // ── Phase 2: All premium cookies failed → fallback to normal cookies ───────
   if (normalCandidates.length > 0) {
-    console.warn(`[Cookies] All ${maxPremiumAttempts} premium cookies failed. Trying normal fallback cookies (${normalCandidates.length} available)...`);
+    console.warn(`[Cookies] All premium cookies failed. Trying normal fallback cookies (${normalCandidates.length} available)...`);
     const maxNormalAttempts = Math.min(normalCandidates.length, 3);
     for (let i = 0; i < maxNormalAttempts; i++) {
       try {
