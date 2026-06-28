@@ -137,13 +137,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
   }
 
   const allCookies = await getActiveCookies();
-  const activeCookies = allCookies
-    .filter(c => c.status === 'active')
-    .sort((a, b) => {
-      const timeA = a.updatedAt?._seconds ? a.updatedAt._seconds * 1000 : new Date(a.updatedAt || 0).getTime();
-      const timeB = b.updatedAt?._seconds ? b.updatedAt._seconds * 1000 : new Date(b.updatedAt || 0).getTime();
-      return timeA - timeB;
-    });
+  const activeCookies = allCookies.filter(c => c.status === 'active');
 
   if (activeCookies.length === 0) {
     console.warn("[Cookies] No active cookies found in Firestore. Attempting parsing without cookie...");
@@ -151,82 +145,112 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return { parsedData, activeCookie: '' };
   }
 
-  // ── Build candidate list: premium cookies first, then normal fallback ──
-  const primaryPool  = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'premium');
-  const fallbackPool = activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'normal');
-  
-  let candidates = [...primaryPool, ...fallbackPool];
-  if (options.skipCookie) {
-    console.log(`[Cookies] Skipping requested slow/current cookie: "${options.skipCookie.substring(0, 15)}..."`);
-    const filtered = candidates.filter(c => c.value !== options.skipCookie);
-    if (filtered.length > 0) {
-      candidates = filtered;
+  // ── Fisher-Yates shuffle for true random rotation across servers ──────────
+  function shufflePool(arr) {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
     }
+    return a;
   }
+
+  // ── Build candidate pools: ALL premium cookies shuffled → then normal cookies shuffled ──
+  // Premium cookies are ALWAYS tried first (with true random rotation among them).
+  // Normal cookies serve as fallback ONLY when every premium cookie has failed.
+  const premiumPool = shufflePool(activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'premium'));
+  const normalPool  = shufflePool(activeCookies.filter(c => (c.tier || c.cookieType || 'normal') !== 'premium'));
+
+  let candidates = [...premiumPool, ...normalPool];
+
+  // skipCookie: exclude the currently-slow cookie so user gets a fresh different server
+  if (options.skipCookie) {
+    console.log(`[Cookies] Skipping cookie: "${options.skipCookie.substring(0, 15)}..."`);
+    const filtered = candidates.filter(c => c.value !== options.skipCookie);
+    if (filtered.length > 0) candidates = filtered;
+  }
+
+  const premiumCandidates = candidates.filter(c => (c.tier || c.cookieType || 'normal') === 'premium');
+  const normalCandidates  = candidates.filter(c => (c.tier || c.cookieType || 'normal') !== 'premium');
 
   let lastError = new Error("No active cookies succeeded to parse the link.");
-  const maxAttempts = Math.min(candidates.length, 5); // Try up to 5 cookies max to prevent high latency
 
-  for (let i = 0; i < maxAttempts; i++) {
-    const selectedCookie = candidates[i];
+  // ── Shared helpers ─────────────────────────────────────────────────────────
+  const tryCookie = async (selectedCookie, label) => {
     const isPremium = (selectedCookie.tier || selectedCookie.cookieType || 'normal') === 'premium';
-    console.log(`[Cookies] Attempt ${i + 1}/${maxAttempts} using ${isPremium ? 'premium' : 'normal'} cookie "${selectedCookie.name}" (fails: ${selectedCookie.failCount || 0})`);
+    const srvName   = selectedCookie.serverName || selectedCookie.name || 'Server 01';
+    console.log(`[Cookies] ${label} | ${isPremium ? 'PREMIUM' : 'normal'} | cookie "${selectedCookie.name}" | server "${srvName}" | fails: ${selectedCookie.failCount || 0}`);
 
-    try {
-      const parsedData = await parseTeraBoxLink(url, selectedCookie.value, options);
+    const parsedData = await parseTeraBoxLink(url, selectedCookie.value, options);
 
-      // Success — reset failCount, increment counters
-      const updates = {
-        requestCount: admin.firestore.FieldValue.increment(1),
-        successCount: admin.firestore.FieldValue.increment(1),
-        failCount: 0,
-        updatedAt: new Date()
-      };
-      
-      db.collection('cookies').doc(selectedCookie.id).update(updates).then(() => {
-        clearCookieCache();
-      }).catch(e => {
-        console.error(`[Cookies] Failed to update success stats for ${selectedCookie.name}:`, e.message);
-      });
+    // Non-blocking success update
+    db.collection('cookies').doc(selectedCookie.id).update({
+      requestCount: admin.firestore.FieldValue.increment(1),
+      successCount: admin.firestore.FieldValue.increment(1),
+      failCount: 0,
+      updatedAt: new Date()
+    }).then(() => clearCookieCache())
+      .catch(e => console.error(`[Cookies] Success update failed for "${selectedCookie.name}":`, e.message));
 
-      return { parsedData, activeCookie: selectedCookie.value, activeCookieServerName: selectedCookie.serverName || 'Server 01' };
-    } catch (err) {
-      console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
-      lastError = err;
+    return {
+      parsedData,
+      activeCookie: selectedCookie.value,
+      activeCookieServerName: srvName
+    };
+  };
 
-      // Update failure stats on Firestore (done asynchronously, doesn't block next attempt)
-      (async () => {
-        try {
-          let freshFailCount = 0;
-          const freshDoc = await db.collection('cookies').doc(selectedCookie.id).get();
-          if (freshDoc.exists) {
-            freshFailCount = freshDoc.data().failCount || 0;
-          }
-          const newFailCount = freshFailCount + 1;
-          const updates = {
-            requestCount: admin.firestore.FieldValue.increment(1),
-            unsuccessCount: admin.firestore.FieldValue.increment(1),
-            failCount: newFailCount,
-            updatedAt: new Date()
-          };
-          
-          if (newFailCount >= 10) {
-            updates.status = 'expired';
-            console.log(`[Cookies] Cookie "${selectedCookie.name}" reached 10 continuous failures. Moving to expired.`);
-          }
-          
-          await db.collection('cookies').doc(selectedCookie.id).update(updates);
-          clearCookieCache();
-        } catch (e) {
-          console.error(`[Cookies] Failed to update fail stats for ${selectedCookie.name}:`, e.message);
+  const recordFailure = (selectedCookie, err) => {
+    lastError = err;
+    console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
+
+    // Non-blocking failure stats update
+    (async () => {
+      try {
+        const freshDoc = await db.collection('cookies').doc(selectedCookie.id).get();
+        const freshFailCount = freshDoc.exists ? (freshDoc.data().failCount || 0) : 0;
+        const newFailCount = freshFailCount + 1;
+        const updates = {
+          requestCount: admin.firestore.FieldValue.increment(1),
+          unsuccessCount: admin.firestore.FieldValue.increment(1),
+          failCount: newFailCount,
+          updatedAt: new Date()
+        };
+        if (newFailCount >= 10) {
+          updates.status = 'expired';
+          console.log(`[Cookies] Cookie "${selectedCookie.name}" reached 10 failures. Marking expired.`);
         }
-      })();
+        await db.collection('cookies').doc(selectedCookie.id).update(updates);
+        clearCookieCache();
+      } catch (e) {
+        console.error(`[Cookies] Failed to record failure for "${selectedCookie.name}":`, e.message);
+      }
+    })();
+  };
 
-      // Continue to the next candidate cookie in the loop!
+  // ── Phase 1: Try ALL premium cookies (random rotation) ────────────────────
+  const maxPremiumAttempts = Math.min(premiumCandidates.length, 5);
+  for (let i = 0; i < maxPremiumAttempts; i++) {
+    try {
+      return await tryCookie(premiumCandidates[i], `Premium [${i + 1}/${maxPremiumAttempts}]`);
+    } catch (err) {
+      recordFailure(premiumCandidates[i], err);
     }
   }
 
-  // All tried candidate cookies failed — throw the last error
+  // ── Phase 2: All premium cookies failed → fallback to normal cookies ───────
+  if (normalCandidates.length > 0) {
+    console.warn(`[Cookies] All ${maxPremiumAttempts} premium cookies failed. Trying normal fallback cookies (${normalCandidates.length} available)...`);
+    const maxNormalAttempts = Math.min(normalCandidates.length, 3);
+    for (let i = 0; i < maxNormalAttempts; i++) {
+      try {
+        return await tryCookie(normalCandidates[i], `Normal fallback [${i + 1}/${maxNormalAttempts}]`);
+      } catch (err) {
+        recordFailure(normalCandidates[i], err);
+      }
+    }
+  }
+
+  // All cookies exhausted — throw the last error
   throw lastError;
 }
 
