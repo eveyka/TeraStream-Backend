@@ -878,7 +878,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: Math.floor(Math.random() * 2500) + 500,
+        viewsCount: 1, // Real count — starts from 1 on first play
         downloadsCount: 0,
         likesCount: 0,
         isFeatured: false,
