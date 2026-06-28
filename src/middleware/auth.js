@@ -131,6 +131,41 @@ function checkAuth(required = true) {
         // else: no expiresAt means LIFETIME premium — keep as premium
       }
 
+      // Automatically check and handle daily video limit reset
+      if (userProfile.role === 'user' && userProfile.limitUsage) {
+        const now = new Date();
+        const lastResetDate = new Date(userProfile.limitUsage.lastReset || now);
+        const diffTime = Math.abs(now - lastResetDate);
+        const diffDays = diffTime / (1000 * 60 * 60 * 24);
+
+        // Fetch settings (using lazy import to avoid circular dependency)
+        let limitResetDays = 1;
+        try {
+          const { getGlobalSettings } = require('../utils/limits');
+          const globalSettings = await getGlobalSettings();
+          limitResetDays = globalSettings.limitResetDays || 1;
+        } catch (settingsErr) {
+          console.warn('[Auth Middleware] Failed to fetch settings for limit check:', settingsErr.message);
+        }
+
+        if (diffDays >= limitResetDays) {
+          userProfile.limitUsage = {
+            count: 0,
+            lastReset: now.toISOString(),
+            watchedVideoIds: []
+          };
+          // Non-blocking update to database
+          db.collection('users').doc(uid).update({ limitUsage: userProfile.limitUsage })
+            .catch(err => console.error('[Auth Middleware] Failed to reset user limit in DB:', err.message));
+
+          // Also update the cached object in userCache
+          const cachedEntry = userCache.get(uid);
+          if (cachedEntry) {
+            cachedEntry.data.limitUsage = userProfile.limitUsage;
+          }
+        }
+      }
+
       if (isNewUser) {
         // Auto-save user record if not present
         await db.collection('users').doc(uid).set(userProfile);
@@ -166,8 +201,19 @@ function restrictTo(allowedRoles) {
   };
 }
 
+/**
+ * Sync in-memory user cache limitUsage.
+ */
+function updateUserCacheLimit(uid, limitUsage) {
+  const cached = userCache.get(uid);
+  if (cached && cached.data) {
+    cached.data.limitUsage = limitUsage;
+  }
+}
+
 module.exports = {
   checkAuth,
   restrictTo,
-  clearUserCache
+  clearUserCache,
+  updateUserCacheLimit
 };

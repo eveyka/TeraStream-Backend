@@ -154,6 +154,9 @@ async function checkLimit(user, videoId, ipAddress = null) {
       };
     }
 
+    // Assign the limitUsage object back to user profile so it's retained in memory
+    userData.limitUsage = limitUsage;
+
     if (!limitUsage.watchedVideoIds) {
       limitUsage.watchedVideoIds = [];
     }
@@ -218,6 +221,10 @@ async function incrementLimit(user, videoId, ipAddress = null) {
     if (!limitUsage.watchedVideoIds.includes(videoId)) {
       limitUsage.count += 1;
       limitUsage.watchedVideoIds.push(videoId);
+      
+      // Ensure local request user object is updated
+      user.limitUsage = limitUsage;
+
       await db.collection('users').doc(user.uid).update({ limitUsage });
 
       // ⭐ Sync in-memory user cache with the updated limitUsage to prevent race conditions
@@ -225,7 +232,7 @@ async function incrementLimit(user, videoId, ipAddress = null) {
         const { updateUserCacheLimit } = require('../middleware/auth');
         updateUserCacheLimit(user.uid, limitUsage);
       } catch (cacheErr) {
-        // Safe to ignore if middleware exports are not fully bound yet
+        console.error('[Limits Utility] failed to update user cache:', cacheErr.message);
       }
     }
   } catch (error) {
