@@ -203,12 +203,13 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     lastError = err;
     console.error(`[Cookies] Cookie "${selectedCookie.name}" failed: ${err.message}`);
 
-    // Non-blocking failure stats update
+    // Non-blocking failure stats update.
+    // ⚡ OPTIMIZATION: Use locally cached failCount (from getActiveCookies cache) instead of
+    // a fresh .get() read — saves 1 Firestore read per cookie failure.
     (async () => {
       try {
-        const freshDoc = await db.collection('cookies').doc(selectedCookie.id).get();
-        const freshFailCount = freshDoc.exists ? (freshDoc.data().failCount || 0) : 0;
-        const newFailCount = freshFailCount + 1;
+        const cachedFailCount = selectedCookie.failCount || 0;
+        const newFailCount = cachedFailCount + 1;
         const updates = {
           requestCount: admin.firestore.FieldValue.increment(1),
           unsuccessCount: admin.firestore.FieldValue.increment(1),
@@ -217,7 +218,7 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
         };
         if (newFailCount >= 10) {
           updates.status = 'expired';
-          console.log(`[Cookies] Cookie "${selectedCookie.name}" reached 10 failures. Marking expired.`);
+          console.log(`[Cookies] Cookie "${selectedCookie.name}" reached 10 failures (cached count). Marking expired.`);
         }
         await db.collection('cookies').doc(selectedCookie.id).update(updates);
         clearCookieCache();
@@ -928,11 +929,13 @@ router.post('/play', checkAuth(false), async (req, res) => {
       await videoRef.update(updates);
     }
 
-    // If user is logged in (not guest), save/update history
+    // If user is logged in (not guest), save/update history + stats in ONE read
+    let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
       const historyId = `${req.user.uid}_${videoId}`;
       const historyRef = db.collection('history').doc(historyId);
-      
+
+      // Write history (merge so progress isn't reset if it already exists)
       await historyRef.set({
         id: historyId,
         uid: req.user.uid,
@@ -942,25 +945,26 @@ router.post('/play', checkAuth(false), async (req, res) => {
         duration: 0
       }, { merge: true });
 
-      // Update user statistics
+      // ⚡ OPTIMIZATION: Single user read for both stats update AND limitUsage response.
+      // Previously this was 2 separate reads (L947 stats + L960 limitUsage). Now it's 1.
       const userRef = db.collection('users').doc(req.user.uid);
       const userDoc = await userRef.get();
       if (userDoc.exists) {
-        const stats = userDoc.data().stats || { streamsCount: 0, downloadsCount: 0 };
+        const userData = userDoc.data();
+        const stats = userData.stats || { streamsCount: 0, downloadsCount: 0 };
         stats.streamsCount += 1;
         await userRef.update({ stats });
+        // Reuse same read for limitUsage — no extra read needed
+        updatedLimitUsage = userData.limitUsage || null;
       }
     }
 
     // Increment limit usage on successful stream track
     await incrementLimit(req.user, videoId, req.ip);
 
-    let updatedLimitUsage = null;
-    if (req.user && req.user.uid !== 'guest') {
-      const userDoc = await db.collection('users').doc(req.user.uid).get();
-      if (userDoc.exists) {
-        updatedLimitUsage = userDoc.data().limitUsage || null;
-      }
+    // Re-read limitUsage from incrementLimit's updated cache (user object is already updated in memory)
+    if (req.user && req.user.uid !== 'guest' && req.user.limitUsage) {
+      updatedLimitUsage = req.user.limitUsage;
     }
 
     res.json({ 
@@ -1243,16 +1247,16 @@ router.get('/details', checkAuth(false), async (req, res) => {
 
     const host = req.get('host');
     const protocol = getProtocol(req);
-    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
+    // ⚡ OPTIMIZATION: Removed wasted selectActiveCookie() call — parseWithCookieRotation()
+    // below does its own full rotation and overrides any pre-selected cookie anyway.
     const customCookie = req.headers['x-terabox-cookie'] || null;
-    const activeNdus = customCookie || systemNdus || '';
 
     // Generate the stream proxy URL by pre-resolving the direct link fresh for this details request
     const rawUrl = videoData.rawUrl || videoData.shortUrl;
     console.log(`[Details API] Pre-resolving direct link dynamically for video ${id} (forceRefresh: ${forceRefresh}, skipCookie: ${skipCookie})`);
     
     let freshDlink = "";
-    let resolvedCookie = activeNdus;
+    let resolvedCookie = customCookie || '';
     let activeCookieServerName = "Server 01";
     let freshParsed = null;
     const workerUrl = selectWorkerUrl();
