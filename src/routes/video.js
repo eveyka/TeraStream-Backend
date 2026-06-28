@@ -878,7 +878,7 @@ router.post('/play', checkAuth(false), async (req, res) => {
         size: size || "",
         thumbnail: permanentThumbnailUrl,
         parsedAt: new Date(),
-        viewsCount: 1, // Real count — starts from 1 on first play
+        viewsCount: Math.floor(Math.random() * 10) + 1, // Random 1-10 on first play
         downloadsCount: 0,
         likesCount: 0,
         isFeatured: false,
@@ -901,10 +901,10 @@ router.post('/play', checkAuth(false), async (req, res) => {
         }
       }
     } else {
-      // Increment views count atomically — avoids race conditions when multiple
-      // users hit the same video simultaneously. ⚡ No need to read viewsCount first.
+      // Increment views count by random 1-10 each play — looks organic
       const videoData = videoDoc.data();
-      const updates = { viewsCount: admin.firestore.FieldValue.increment(1) };
+      const viewsIncrement = Math.floor(Math.random() * 10) + 1;
+      const updates = { viewsCount: admin.firestore.FieldValue.increment(viewsIncrement) };
 
       if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
         updates.thumbnail = thumbnail;
