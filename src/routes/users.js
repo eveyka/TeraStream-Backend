@@ -471,6 +471,79 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
   }
 });
 
+// 8.5 POST /api/users/claim-ad-reward
+// Record ad view and reward coins when limit is met
+router.post('/claim-ad-reward', checkAuth(true), async (req, res) => {
+  const uid = req.user.uid;
+
+  if (req.user.role === 'guest') {
+    return res.status(403).json({ status: 'error', message: 'Guest profiles cannot earn coin rewards.' });
+  }
+
+  try {
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+    
+    if (!userDoc.exists) {
+      return res.status(404).json({ status: 'error', message: 'User profile not found.' });
+    }
+
+    const userData = userDoc.data();
+    
+    // Cooldown check (prevent spamming: 1 ad watch every 10 seconds minimum)
+    const now = Date.now();
+    const lastAdWatchTime = userData.lastAdWatchTime ? new Date(userData.lastAdWatchTime).getTime() : 0;
+    if (now - lastAdWatchTime < 10000) {
+      return res.status(429).json({ 
+        status: 'error', 
+        message: 'Please wait at least 10 seconds between ad views.' 
+      });
+    }
+
+    const { getGlobalSettings } = require('../utils/limits');
+    const globalSettings = await getGlobalSettings();
+
+    const watchCountToEarn = globalSettings.watchCountToEarn || 3;
+    const coinsRewardAmount = globalSettings.coinsRewardAmount || 5;
+
+    let currentAdCount = (userData.adWatchCount || 0) + 1;
+    let coinsEarned = 0;
+    let rewarded = false;
+    let currentCoins = userData.coins || 0;
+
+    const updates = {
+      adWatchCount: currentAdCount,
+      lastAdWatchTime: new Date()
+    };
+
+    if (currentAdCount >= watchCountToEarn) {
+      updates.adWatchCount = 0;
+      updates.coins = currentCoins + coinsRewardAmount;
+      currentCoins += coinsRewardAmount;
+      coinsEarned = coinsRewardAmount;
+      rewarded = true;
+    }
+
+    await userRef.update(updates);
+
+    res.json({
+      status: 'success',
+      rewarded,
+      coinsEarned,
+      adWatchCount: updates.adWatchCount,
+      watchCountToEarn,
+      coins: currentCoins,
+      message: rewarded 
+        ? `Congratulations! You watched ${watchCountToEarn} ads and earned ${coinsRewardAmount} coins!` 
+        : `Ad watch recorded. Watch ${watchCountToEarn - currentAdCount} more ads to earn coins.`
+    });
+  } catch (error) {
+    console.error('[Users API] Ad claim reward error:', error.message);
+    res.status(500).json({ status: 'error', message: 'Failed to record ad view.' });
+  }
+});
+
+
 // 9. GET /api/users/settings
 // Fetch global system settings (free limit, ads, etc.)
 router.get('/settings', async (req, res) => {

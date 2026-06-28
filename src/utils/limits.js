@@ -17,8 +17,11 @@ async function getGlobalSettings() {
       guestVideoLimit: 5,
       userVideoLimit: 100,
       limitResetDays: 1,
-      adsPercentage: 100,
-      freeAccessActive: true
+      adsPercentage: 0,
+      freeAccessActive: true,
+      adsLink: 'https://www.effectivecpmnetwork.com/x4kr5y2q5?key=4798267cd8dced9553dc4fe01d46a87f',
+      watchCountToEarn: 3,
+      coinsRewardAmount: 5
     };
     cachedGlobalSettingsTs = now;
   } catch (err) {
@@ -28,8 +31,11 @@ async function getGlobalSettings() {
       guestVideoLimit: 5,
       userVideoLimit: 100,
       limitResetDays: 1,
-      adsPercentage: 100,
-      freeAccessActive: true
+      adsPercentage: 0,
+      freeAccessActive: true,
+      adsLink: 'https://www.effectivecpmnetwork.com/x4kr5y2q5?key=4798267cd8dced9553dc4fe01d46a87f',
+      watchCountToEarn: 3,
+      coinsRewardAmount: 5
     };
   }
   return cachedGlobalSettings;

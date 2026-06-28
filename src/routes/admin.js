@@ -1138,8 +1138,11 @@ router.get('/settings', async (req, res) => {
       guestVideoLimit: 5,
       userVideoLimit: 100,
       limitResetDays: 1,
-      adsPercentage: 100,
-      freeAccessActive: true
+      adsPercentage: 0,
+      freeAccessActive: true,
+      adsLink: 'https://www.effectivecpmnetwork.com/x4kr5y2q5?key=4798267cd8dced9553dc4fe01d46a87f',
+      watchCountToEarn: 3,
+      coinsRewardAmount: 5
     };
     const settings = doc.exists ? { ...defaultSettings, ...doc.data() } : defaultSettings;
     res.json({ status: 'success', data: settings });
@@ -1151,14 +1154,17 @@ router.get('/settings', async (req, res) => {
 // 19. PUT /api/admin/settings
 // Update global system settings
 router.put('/settings', async (req, res) => {
-  const { guestVideoLimit, userVideoLimit, limitResetDays, adsPercentage, freeAccessActive } = req.body;
+  const { guestVideoLimit, userVideoLimit, limitResetDays, adsPercentage, freeAccessActive, adsLink, watchCountToEarn, coinsRewardAmount } = req.body;
   try {
     const updates = {
       guestVideoLimit: parseInt(guestVideoLimit) ?? 5,
       userVideoLimit: parseInt(userVideoLimit) ?? 100,
       limitResetDays: parseFloat(limitResetDays) ?? 1,
-      adsPercentage: parseInt(adsPercentage) ?? 100,
+      adsPercentage: parseInt(adsPercentage) ?? 0,
       freeAccessActive: freeAccessActive !== false,
+      adsLink: adsLink || 'https://www.effectivecpmnetwork.com/x4kr5y2q5?key=4798267cd8dced9553dc4fe01d46a87f',
+      watchCountToEarn: parseInt(watchCountToEarn) || 3,
+      coinsRewardAmount: parseInt(coinsRewardAmount) || 5,
       updatedAt: new Date()
     };
     await db.collection('settings').doc('global').set(updates, { merge: true });
