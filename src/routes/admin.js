@@ -217,6 +217,117 @@ router.get('/stats', async (req, res) => {
   }
 });
 
+// 1b. GET /api/admin/user-analytics
+// Real-time video watch analytics: Top viewers overall & Last 60 minutes breakdown
+router.get('/user-analytics', async (req, res) => {
+  try {
+    // 1. Fetch Top Viewers Overall (from users collection)
+    const topUsersSnapshot = await db.collection('users')
+      .orderBy('stats.streamsCount', 'desc')
+      .limit(15)
+      .get();
+
+    const topViewersOverall = [];
+    topUsersSnapshot.forEach(doc => {
+      const u = doc.data();
+      topViewersOverall.push({
+        uid: u.uid,
+        email: u.email || 'No email',
+        username: u.username || u.displayName || u.email?.split('@')[0] || 'User',
+        role: u.role || 'user',
+        totalStreams: u.stats?.streamsCount || 0,
+        totalDownloads: u.stats?.downloadsCount || 0,
+        joinedAt: u.joinedAt
+      });
+    });
+
+    // 2. Fetch Recent Watch Activity (Last 60 Minutes)
+    const sixtyMinsAgo = new Date(Date.now() - 60 * 60 * 1000);
+    let recentHistorySnapshot;
+    try {
+      recentHistorySnapshot = await db.collection('history')
+        .where('watchedAt', '>=', sixtyMinsAgo)
+        .limit(300)
+        .get();
+    } catch (queryErr) {
+      console.warn('[Admin Analytics] Index fallback for watchedAt history query:', queryErr.message);
+      recentHistorySnapshot = await db.collection('history').limit(300).get();
+    }
+
+    const userRecentMap = {};
+    let totalRecentStreams = 0;
+
+    recentHistorySnapshot.forEach(doc => {
+      const h = doc.data();
+      if (!h.watchedAt) return;
+      const watchTime = h.watchedAt.toDate ? h.watchedAt.toDate() : new Date(h.watchedAt);
+      
+      if (watchTime >= sixtyMinsAgo) {
+        totalRecentStreams++;
+        const uid = h.uid || 'guest';
+        if (!userRecentMap[uid]) {
+          userRecentMap[uid] = {
+            uid,
+            recentCount: 0,
+            lastWatchedAt: watchTime,
+            latestVideoId: h.videoId
+          };
+        }
+        userRecentMap[uid].recentCount++;
+        if (watchTime > userRecentMap[uid].lastWatchedAt) {
+          userRecentMap[uid].lastWatchedAt = watchTime;
+          userRecentMap[uid].latestVideoId = h.videoId;
+        }
+      }
+    });
+
+    const recentUids = Object.keys(userRecentMap).filter(id => id !== 'guest');
+    const userDetailsMap = {};
+
+    if (recentUids.length > 0) {
+      for (let i = 0; i < recentUids.length; i += 10) {
+        const batch = recentUids.slice(i, i + 10);
+        try {
+          const uSnap = await db.collection('users').where('uid', 'in', batch).get();
+          uSnap.forEach(d => {
+            const u = d.data();
+            userDetailsMap[u.uid] = u;
+          });
+        } catch (_) {}
+      }
+    }
+
+    const recentActiveUsers = Object.values(userRecentMap).map(item => {
+      const u = userDetailsMap[item.uid] || {};
+      return {
+        ...item,
+        email: u.email || (item.uid === 'guest' ? 'Guest User' : 'Unknown User'),
+        username: u.username || u.displayName || u.email?.split('@')[0] || (item.uid === 'guest' ? 'Guest' : 'User'),
+        role: u.role || (item.uid === 'guest' ? 'guest' : 'user'),
+        totalStreams: u.stats?.streamsCount || item.recentCount
+      };
+    });
+
+    recentActiveUsers.sort((a, b) => b.recentCount - a.recentCount);
+
+    res.json({
+      status: 'success',
+      data: {
+        summary: {
+          totalRecentStreams,
+          activeUsersLast60Mins: recentActiveUsers.length,
+          topRecentUser: recentActiveUsers[0] ? recentActiveUsers[0].username : 'None'
+        },
+        topViewersOverall,
+        recentActiveUsers
+      }
+    });
+  } catch (error) {
+    console.error('[Admin Analytics Error]:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
 // 2. GET /api/admin/users
 // Search and list users — paginated (limit 50) to avoid full collection scans
 router.get('/users', async (req, res) => {
