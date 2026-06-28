@@ -85,37 +85,41 @@ function getRefererForUrl(targetUrl) {
 }
 
 /**
- * Record a stream/cookie failure in Firestore
+ * Record a stream/cookie failure in Firestore.
+ * ⚡ OPTIMIZATION: Looks up cookie from in-memory cache (no Firestore read)
+ * and does a direct doc(id).update() instead of an expensive .where() collection scan.
  */
 async function recordCookieFailure(ndusValue) {
   if (!ndusValue) return;
   try {
-    const querySnapshot = await db.collection('cookies').where('value', '==', ndusValue).get();
-    if (querySnapshot.empty) {
-      console.warn(`[Cookies] No cookie matching value "${ndusValue}" found to record failure.`);
+    // Use cached cookie list — getActiveCookies() already imported at top of file,
+    // returns from in-memory cache if cache is warm (no Firestore read)
+    const allCookies = await getActiveCookies();
+    const cookie = allCookies.find(c => c.value === ndusValue);
+
+    if (!cookie) {
+      console.warn(`[Cookies] No cookie matching value found in cache to record stream failure.`);
       return;
     }
-    for (const doc of querySnapshot.docs) {
-      const cookieObj = doc.data();
-      if (cookieObj.status !== 'active') continue;
+    if (cookie.status !== 'active') return;
 
-      const freshFailCount = cookieObj.failCount || 0;
-      const newFailCount = freshFailCount + 1;
-      const updates = {
-        unsuccessCount: admin.firestore.FieldValue.increment(1),
-        failCount: newFailCount,
-        updatedAt: new Date()
-      };
-      if (newFailCount >= 10) {
-        updates.status = 'expired';
-        console.log(`[Cookies] Cookie "${cookieObj.name || doc.id}" reached 10 continuous failures during stream. Expiring...`);
-      }
-      await doc.ref.update(updates);
-      clearCookieCache();
-      console.log(`[Cookies] Incremented failure count for cookie "${cookieObj.name || doc.id}" to ${newFailCount}`);
+    const cachedFailCount = cookie.failCount || 0;
+    const newFailCount = cachedFailCount + 1;
+    const updates = {
+      unsuccessCount: admin.firestore.FieldValue.increment(1),
+      failCount: newFailCount,
+      updatedAt: new Date()
+    };
+    if (newFailCount >= 10) {
+      updates.status = 'expired';
+      console.log(`[Cookies] Cookie "${cookie.name || cookie.id}" reached 10 stream failures. Expiring...`);
     }
+    // Direct doc update by ID — no collection scan needed
+    await db.collection('cookies').doc(cookie.id).update(updates);
+    clearCookieCache();
+    console.log(`[Cookies] Stream failure recorded for "${cookie.name || cookie.id}" (failCount: ${newFailCount})`);
   } catch (err) {
-    console.error(`[Cookies] Failed to record failure for cookie value:`, err.message);
+    console.error(`[Cookies] Failed to record stream failure:`, err.message);
   }
 }
 
@@ -897,11 +901,11 @@ router.post('/play', checkAuth(false), async (req, res) => {
         }
       }
     } else {
-      // Increment views count in video doc
+      // Increment views count atomically — avoids race conditions when multiple
+      // users hit the same video simultaneously. ⚡ No need to read viewsCount first.
       const videoData = videoDoc.data();
-      const currentViews = videoData.viewsCount || 0;
-      const updates = { viewsCount: currentViews + 1 };
-      
+      const updates = { viewsCount: admin.firestore.FieldValue.increment(1) };
+
       if (thumbnail && (!videoData.thumbnail || videoData.thumbnail.includes('/api/video/thumbnail/') || videoData.thumbnail.includes('picsum.photos'))) {
         updates.thumbnail = thumbnail;
       }
