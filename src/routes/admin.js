@@ -121,69 +121,96 @@ async function selectActiveCookie(user, options = {}) {
   return value;
 }
 
-// Helpers used inside routes or by video.js
-
-
 // Secure all admin routes
 router.use(checkAuth(true));
 router.use(restrictTo(['admin']));
 
+// ─── Admin Stats in-memory cache (5 min TTL) ─────────────────────────────────
+let _adminStatsCache = null;
+let _adminStatsCacheTs = 0;
+const ADMIN_STATS_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 // 1. GET /api/admin/stats
 // Returns summary statistics for admin dashboard
 router.get('/stats', async (req, res) => {
   try {
-    // Aggregate Total Users
-    const usersSnapshot = await db.collection('users').get();
-    const totalUsers = usersSnapshot.size;
+    // ⚡ OPTIMIZATION: Use 5-min in-memory cache + aggregated stats/global doc.
+    // This replaces a full users-collection scan (N reads) with 1 doc read.
+    const now = Date.now();
+    if (_adminStatsCache && (now - _adminStatsCacheTs < ADMIN_STATS_TTL_MS)) {
+      const serverStatus = {
+        uptime: Math.floor(os.uptime()),
+        ramUsage: `${(((os.totalmem() - os.freemem()) / os.totalmem()) * 100).toFixed(1)}%`,
+        platform: os.platform(),
+        dbConnected: true,
+        dbMode: isMock ? 'Local JSON Mock DB' : 'Cloud Firestore'
+      };
+      return res.json({ status: 'success', data: { ..._adminStatsCache, serverStatus } });
+    }
 
-    // Aggregate Total Streams, Downloads, and SaaS Revenue
+    // Try reading aggregated stats doc first (1 read instead of N)
+    let totalUsers = 0;
     let totalStreams = 0;
     let totalDownloads = 0;
     let totalRevenue = 0;
+    let usedAggregatedDoc = false;
 
-    usersSnapshot.forEach(doc => {
-      const data = doc.data();
-      if (data.stats) {
-        totalStreams += data.stats.streamsCount || 0;
-        totalDownloads += data.stats.downloadsCount || 0;
+    try {
+      const statsDoc = await db.collection('stats').doc('global').get();
+      if (statsDoc.exists) {
+        const s = statsDoc.data();
+        totalUsers = s.totalUsers || 0;
+        totalStreams = s.totalStreams || 0;
+        totalDownloads = s.totalDownloads || 0;
+        totalRevenue = s.totalRevenue || 0;
+        usedAggregatedDoc = true;
       }
-      if (data.developerPlan && data.developerPlan.pricePaid) {
-        totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
-      }
-    });
-
-    // Fallback: Check downloads collection size if stats are empty
-    if (totalDownloads === 0) {
-      try {
-        const dlSnapshot = await db.collection('downloads').get();
-        totalDownloads = dlSnapshot.size;
-      } catch (_) {}
+    } catch (aggErr) {
+      console.warn('[Admin Stats] Could not read stats/global doc, falling back:', aggErr.message);
     }
 
-    // Server Health metrics
+    // Fallback: full collection scan (only if aggregated doc missing — seeds it for future calls)
+    if (!usedAggregatedDoc) {
+      console.log('[Admin Stats] stats/global doc missing — seeding from collection scan (one-time only).');
+      const usersSnapshot = await db.collection('users').get();
+      totalUsers = usersSnapshot.size;
+      usersSnapshot.forEach(doc => {
+        const data = doc.data();
+        if (data.stats) {
+          totalStreams += data.stats.streamsCount || 0;
+          totalDownloads += data.stats.downloadsCount || 0;
+        }
+        if (data.developerPlan && data.developerPlan.pricePaid) {
+          totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
+        }
+      });
+      if (totalDownloads === 0) {
+        try {
+          const dlSnapshot = await db.collection('downloads').get();
+          totalDownloads = dlSnapshot.size;
+        } catch (_) {}
+      }
+      // Seed aggregated doc non-blocking for future requests
+      db.collection('stats').doc('global').set(
+        { totalUsers, totalStreams, totalDownloads, totalRevenue }, { merge: true }
+      ).catch(e => console.warn('[Admin Stats] Failed to seed stats/global:', e.message));
+    }
+
     const freeMem = os.freemem();
     const totalMem = os.totalmem();
-    const ramUsage = (((totalMem - freeMem) / totalMem) * 100).toFixed(1);
-
     const serverStatus = {
       uptime: Math.floor(os.uptime()),
-      ramUsage: `${ramUsage}%`,
+      ramUsage: `${(((totalMem - freeMem) / totalMem) * 100).toFixed(1)}%`,
       platform: os.platform(),
       dbConnected: true,
       dbMode: isMock ? 'Local JSON Mock DB' : 'Cloud Firestore'
     };
 
-    res.json({
-      status: 'success',
-      data: {
-        totalUsers,
-        totalStreams,
-        totalDownloads,
-        revenue: `$${totalRevenue.toFixed(2)}`,
-        serverStatus
-      }
-    });
+    const statsPayload = { totalUsers, totalStreams, totalDownloads, revenue: `$${totalRevenue.toFixed(2)}` };
+    _adminStatsCache = statsPayload;
+    _adminStatsCacheTs = now;
+
+    res.json({ status: 'success', data: { ...statsPayload, serverStatus } });
   } catch (error) {
     console.error('[Admin API] Stats fetch error:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
@@ -191,27 +218,54 @@ router.get('/stats', async (req, res) => {
 });
 
 // 2. GET /api/admin/users
-// Search and list all users
+// Search and list users — paginated (limit 50) to avoid full collection scans
 router.get('/users', async (req, res) => {
-  const { query } = req.query;
+  const { query, lastKey } = req.query;
 
   try {
-    const snapshot = await db.collection('users').get();
     let users = [];
-    
-    snapshot.forEach(doc => {
-      users.push(doc.data());
-    });
 
-    if (query) {
-      const lowerQuery = query.toLowerCase();
-      users = users.filter(u => 
-        (u.username || '').toLowerCase().includes(lowerQuery) || 
-        (u.email || '').toLowerCase().includes(lowerQuery)
-      );
+    if (query && query.trim()) {
+      // ⚡ OPTIMIZATION: When searching, use Firestore range query on email field.
+      // This reads far fewer documents than fetching all users and filtering in-memory.
+      const q = query.trim().toLowerCase();
+      const emailSnapshot = await db.collection('users')
+        .where('email', '>=', q)
+        .where('email', '<=', q + '\uf8ff')
+        .limit(50)
+        .get();
+      emailSnapshot.forEach(doc => users.push(doc.data()));
+
+      // Also search by username prefix if no email results
+      if (users.length === 0) {
+        const nameSnapshot = await db.collection('users')
+          .where('username', '>=', q)
+          .where('username', '<=', q + '\uf8ff')
+          .limit(50)
+          .get();
+        nameSnapshot.forEach(doc => users.push(doc.data()));
+      }
+    } else {
+      // ⚡ OPTIMIZATION: Paginated fetch — 50 users per page using cursor.
+      let queryRef = db.collection('users').orderBy('joinedAt', 'desc').limit(50);
+
+      if (lastKey) {
+        try {
+          const lastDoc = await db.collection('users').doc(lastKey).get();
+          if (lastDoc.exists) queryRef = queryRef.startAfter(lastDoc);
+        } catch (_) {}
+      }
+
+      const snapshot = await queryRef.get();
+      snapshot.forEach(doc => users.push(doc.data()));
     }
 
-    res.json({ status: 'success', data: users });
+    // Provide nextLastKey for pagination cursor
+    const nextLastKey = (!query && users.length === 50)
+      ? (users[users.length - 1].uid || null)
+      : null;
+
+    res.json({ status: 'success', data: users, nextLastKey });
   } catch (error) {
     res.status(500).json({ status: 'error', message: error.message });
   }
@@ -1188,3 +1242,25 @@ module.exports.getCookiesByTier = getCookiesByTier;
 module.exports.selectActiveCookie = selectActiveCookie;
 module.exports.selectCookieForUser = selectCookieForUser;
 module.exports.clearCookieCache = clearCookieCache;
+
+/**
+ * ⚡ Increment the aggregated stats/global document (non-blocking fire-and-forget).
+ * Call from registration, /play, /download, and developer-plan routes.
+ * @param {{ users?: number, streams?: number, downloads?: number, revenue?: number }} fields
+ */
+module.exports.incrementGlobalStats = function incrementGlobalStats(fields = {}) {
+  try {
+    const updates = {};
+    if (fields.users) updates.totalUsers = admin.firestore.FieldValue.increment(fields.users);
+    if (fields.streams) updates.totalStreams = admin.firestore.FieldValue.increment(fields.streams);
+    if (fields.downloads) updates.totalDownloads = admin.firestore.FieldValue.increment(fields.downloads);
+    if (fields.revenue) updates.totalRevenue = admin.firestore.FieldValue.increment(fields.revenue);
+    if (Object.keys(updates).length > 0) {
+      db.collection('stats').doc('global').set(updates, { merge: true })
+        .then(() => { _adminStatsCache = null; }) // bust cache on update
+        .catch(e => console.warn('[GlobalStats] increment failed:', e.message));
+    }
+  } catch (err) {
+    console.warn('[GlobalStats] incrementGlobalStats error:', err.message);
+  }
+};

@@ -117,9 +117,11 @@ router.delete('/clear', checkAuth(true), async (req, res) => {
     const snapshot = await db.collection('history').where('uid', '==', uid).get();
     
     if (!snapshot.empty) {
-      // Delete history docs in batch/individual loops
-      const promises = snapshot.docs.map(doc => doc.ref.delete());
-      await Promise.all(promises);
+      // ⚡ OPTIMIZATION: Use WriteBatch instead of N individual deletes.
+      // This sends all deletes in a single network round-trip to Firestore.
+      const batch = db.batch();
+      snapshot.docs.forEach(doc => batch.delete(doc.ref));
+      await batch.commit();
     }
 
     res.json({

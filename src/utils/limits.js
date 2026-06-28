@@ -6,6 +6,10 @@ let cachedGlobalSettings = null;
 let cachedGlobalSettingsTs = 0;
 const SETTINGS_CACHE_TTL = 15 * 60 * 1000; // 15 minutes
 
+// In-memory cache for guest IP limit checks (5 minutes TTL)
+const guestLimitCache = new Map();
+const GUEST_CACHE_TTL = 5 * 60 * 1000;
+
 async function getGlobalSettings() {
   const now = Date.now();
   if (cachedGlobalSettings && (now - cachedGlobalSettingsTs < SETTINGS_CACHE_TTL)) {
@@ -44,7 +48,8 @@ async function getGlobalSettings() {
 function clearSettingsCache() {
   cachedGlobalSettings = null;
   cachedGlobalSettingsTs = 0;
-  console.log('[Limits] Global settings cache cleared.');
+  guestLimitCache.clear();
+  console.log('[Limits] Global settings and guest cache cleared.');
 }
 
 /**
@@ -73,31 +78,39 @@ async function checkLimit(user, videoId, ipAddress = null) {
         return { allowed: true };
       }
 
-      const guestRef = db.collection('guest_limits').doc(ipHash);
-      const guestSnap = await guestRef.get();
-
       const now = new Date();
       let limitUsage = { count: 0, lastReset: now.toISOString(), watchedVideoIds: [] };
 
-      if (guestSnap.exists) {
-        const guestData = guestSnap.data();
-        limitUsage = guestData.limitUsage || limitUsage;
-        if (!limitUsage.watchedVideoIds) {
-          limitUsage.watchedVideoIds = [];
-        }
+      const cachedGuest = guestLimitCache.get(ipHash);
+      if (cachedGuest && (Date.now() - cachedGuest.ts < GUEST_CACHE_TTL)) {
+        limitUsage = cachedGuest.limitUsage;
+      } else {
+        const guestRef = db.collection('guest_limits').doc(ipHash);
+        const guestSnap = await guestRef.get();
 
-        // Check reset duration
-        const lastResetDate = new Date(limitUsage.lastReset);
-        const diffTime = Math.abs(now - lastResetDate);
-        const diffDays = diffTime / (1000 * 60 * 60 * 24);
-
-        if (diffDays >= (globalSettings.limitResetDays || 1)) {
-          limitUsage = {
-            count: 0,
-            lastReset: now.toISOString(),
-            watchedVideoIds: []
-          };
+        if (guestSnap.exists) {
+          const guestData = guestSnap.data();
+          limitUsage = guestData.limitUsage || limitUsage;
         }
+        guestLimitCache.set(ipHash, { limitUsage, ts: Date.now() });
+      }
+
+      if (!limitUsage.watchedVideoIds) {
+        limitUsage.watchedVideoIds = [];
+      }
+
+      // Check reset duration
+      const lastResetDate = new Date(limitUsage.lastReset);
+      const diffTime = Math.abs(now - lastResetDate);
+      const diffDays = diffTime / (1000 * 60 * 60 * 24);
+
+      if (diffDays >= (globalSettings.limitResetDays || 1)) {
+        limitUsage = {
+          count: 0,
+          lastReset: now.toISOString(),
+          watchedVideoIds: []
+        };
+        guestLimitCache.set(ipHash, { limitUsage, ts: Date.now() });
       }
 
       // If already watched this video in this reset period, permit access
@@ -204,6 +217,7 @@ async function incrementLimit(user, videoId, ipAddress = null) {
       if (!limitUsage.watchedVideoIds.includes(videoId)) {
         limitUsage.count += 1;
         limitUsage.watchedVideoIds.push(videoId);
+        guestLimitCache.set(ipHash, { limitUsage, ts: Date.now() });
         await db.collection('guest_limits').doc(ipHash).set({ limitUsage }, { merge: true });
         console.log(`[Limits] Incremented guest limit for IP hash ${ipHash} to ${limitUsage.count}`);
       }

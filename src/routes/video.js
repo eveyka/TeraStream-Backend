@@ -8,10 +8,31 @@ const { parseTeraBoxLink, buildProxyStreamUrl, decryptStreamToken, buildThumbnai
 const { generateMasterPlaylist, fetchAndRewritePlaylist } = require('../utils/hls');
 const { selectWorkerUrl } = require('../utils/workerPool');
 const { db, admin } = require('../config/firebase');
-const { checkAuth } = require('../middleware/auth');
-const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache } = require('./admin');
+const { checkAuth, updateUserCache } = require('../middleware/auth');
+const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache, incrementGlobalStats } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
+
+// ─── Server-level result caches (reduces repeated expensive Firestore reads) ───
+// Trending cache — 500-doc fetch, valid for 10 minutes
+let _trendingCache = null;
+let _trendingCacheTs = 0;
+const TRENDING_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+// ForYou cache — 200-doc fetch, valid for 10 minutes
+let _forYouCache = null;
+let _forYouCacheTs = 0;
+const FOR_YOU_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+/** Invalidate both listing caches (call after video add/hide/update). */
+function clearVideoListCache() {
+  _trendingCache = null;
+  _trendingCacheTs = 0;
+  _forYouCache = null;
+  _forYouCacheTs = 0;
+  console.log('[VideoCache] Trending + ForYou caches cleared.');
+}
+module.exports = module.exports || {};
 
 // Persistent connection agents with Keep-Alive enabled
 const httpsAgent = new https.Agent({
@@ -890,23 +911,22 @@ router.post('/play', checkAuth(false), async (req, res) => {
 
       // Award coin to the authenticated user since the video is completely new to the DB
       if (req.user && req.user.uid !== 'guest') {
+        const currentCoins = req.user.coins || 0;
+        newCoinCount = currentCoins + 1;
+        req.user.coins = newCoinCount;
         const userRef = db.collection('users').doc(req.user.uid);
-        const userDoc = await userRef.get();
-        if (userDoc.exists) {
-          const currentCoins = userDoc.data().coins || 0;
-          newCoinCount = currentCoins + 1;
-          await userRef.update({
-            coins: newCoinCount,
-            coinHistory: admin.firestore.FieldValue.arrayUnion({
-              type: 'earn_video',
-              amount: 1,
-              videoTitle: title || 'New TeraBox Video',
-              timestamp: new Date()
-            })
-          });
-          earnedCoin = true;
-          console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}. New balance: ${newCoinCount} coins.`);
-        }
+        await userRef.update({
+          coins: newCoinCount,
+          coinHistory: admin.firestore.FieldValue.arrayUnion({
+            type: 'earn_video',
+            amount: 1,
+            videoTitle: title || 'New TeraBox Video',
+            timestamp: new Date()
+          })
+        });
+        updateUserCache(req.user.uid, { coins: newCoinCount });
+        earnedCoin = true;
+        console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first play of new video ${videoId}. New balance: ${newCoinCount} coins.`);
       }
     } else {
       // Increment views count by random 1-10 each play — looks organic
@@ -926,30 +946,29 @@ router.post('/play', checkAuth(false), async (req, res) => {
           // If addedBy exists, only award if it matches the current user.
           // If addedBy is null/missing (e.g. from guest), any registered user who plays it first gets it.
           if (!videoData.addedBy || videoData.addedBy === req.user.uid) {
+            const currentCoins = req.user.coins || 0;
+            newCoinCount = currentCoins + 1;
+            req.user.coins = newCoinCount;
             const userRef = db.collection('users').doc(req.user.uid);
-            const userDoc = await userRef.get();
-            if (userDoc.exists) {
-              const currentCoins = userDoc.data().coins || 0;
-              newCoinCount = currentCoins + 1;
-              await userRef.update({
-                coins: newCoinCount,
-                coinHistory: admin.firestore.FieldValue.arrayUnion({
-                  type: 'earn_video',
-                  amount: 1,
-                  videoTitle: videoData.title || 'New TeraBox Video',
-                  timestamp: new Date()
-                })
-              });
-              earnedCoin = true;
-              console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first watch of new video ${videoId}.`);
-            }
+            await userRef.update({
+              coins: newCoinCount,
+              coinHistory: admin.firestore.FieldValue.arrayUnion({
+                type: 'earn_video',
+                amount: 1,
+                videoTitle: videoData.title || 'New TeraBox Video',
+                timestamp: new Date()
+              })
+            });
+            updateUserCache(req.user.uid, { coins: newCoinCount });
+            earnedCoin = true;
+            console.log(`[Video Play] Awarded 1 coin to user ${req.user.uid} for first watch of new video ${videoId}.`);
           }
         }
       }
       await videoRef.update(updates);
     }
 
-    // If user is logged in (not guest), save/update history + stats in ONE read
+    // If user is logged in (not guest), save/update history + stats
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
       const historyId = `${req.user.uid}_${videoId}`;
@@ -965,22 +984,20 @@ router.post('/play', checkAuth(false), async (req, res) => {
         duration: 0
       }, { merge: true });
 
-      // ⚡ OPTIMIZATION: Single user read for both stats update AND limitUsage response.
-      // Previously this was 2 separate reads (L947 stats + L960 limitUsage). Now it's 1.
+      // ⚡ OPTIMIZATION: Zero user reads! Update stats in memory and DB directly.
       const userRef = db.collection('users').doc(req.user.uid);
-      const userDoc = await userRef.get();
-      if (userDoc.exists) {
-        const userData = userDoc.data();
-        const stats = userData.stats || { streamsCount: 0, downloadsCount: 0 };
-        stats.streamsCount += 1;
-        await userRef.update({ stats });
-        // Reuse same read for limitUsage — no extra read needed
-        updatedLimitUsage = userData.limitUsage || null;
-      }
+      const stats = req.user.stats || { streamsCount: 0, downloadsCount: 0 };
+      stats.streamsCount += 1;
+      req.user.stats = stats;
+      await userRef.update({ stats });
+      updateUserCache(req.user.uid, { stats });
+      updatedLimitUsage = req.user.limitUsage || null;
     }
 
     // Increment limit usage on successful stream track
     await incrementLimit(req.user, videoId, req.ip);
+    // Update aggregated stats doc (non-blocking — keeps admin stats/global accurate)
+    incrementGlobalStats({ streams: 1 });
 
     // Re-read limitUsage from incrementLimit's updated cache (user object is already updated in memory)
     if (req.user && req.user.uid !== 'guest' && req.user.limitUsage) {
@@ -1074,14 +1091,13 @@ router.post('/download', checkAuth(false), async (req, res) => {
     });
 
     // Update user statistics if registered
-    if (uid !== 'guest') {
+    if (uid !== 'guest' && req.user) {
       const userRef = db.collection('users').doc(uid);
-      const userDoc = await userRef.get();
-      if (userDoc.exists) {
-        const stats = userDoc.data().stats || { streamsCount: 0, downloadsCount: 0 };
-        stats.downloadsCount += 1;
-        await userRef.update({ stats });
-      }
+      const stats = req.user.stats || { streamsCount: 0, downloadsCount: 0 };
+      stats.downloadsCount += 1;
+      req.user.stats = stats;
+      await userRef.update({ stats });
+      updateUserCache(uid, { stats });
     }
 
     const customCookie = req.headers['x-terabox-cookie'] || null;
@@ -1113,13 +1129,12 @@ router.post('/download', checkAuth(false), async (req, res) => {
 
     // Increment limit usage on successful download request
     await incrementLimit(req.user, videoId, req.ip);
+    // Update aggregated stats doc (non-blocking)
+    incrementGlobalStats({ downloads: 1 });
 
     let updatedLimitUsage = null;
     if (req.user && req.user.uid !== 'guest') {
-      const userDoc = await db.collection('users').doc(req.user.uid).get();
-      if (userDoc.exists) {
-        updatedLimitUsage = userDoc.data().limitUsage || null;
-      }
+      updatedLimitUsage = req.user.limitUsage || null;
     }
 
     res.json({
@@ -1336,6 +1351,8 @@ router.post('/report', checkAuth(false), async (req, res) => {
 
     // Instantly update status of the video to hidden
     await videoRef.update({ status: 'hidden' });
+    // Invalidate listing caches so hidden video is removed immediately
+    clearVideoListCache();
 
     // Save report document
     const reportId = `rep_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
@@ -1373,10 +1390,11 @@ router.get('/search', checkAuth(false), async (req, res) => {
     let nextLastKey = null;
 
     if (query && query.trim()) {
-      // For text query, pull a larger batch and filter in-memory since Firestore doesn't support full-text search
+      // For text query, pull a batch and filter in-memory since Firestore doesn't support full-text search.
+      // ⚡ OPTIMIZATION: Reduced from 300 → 100 docs. 300 was overkill; titles are usually unique enough.
       const snapshot = await db.collection('videos')
         .orderBy('parsedAt', 'desc')
-        .limit(300)
+        .limit(100)
         .get();
 
       snapshot.forEach(doc => {
@@ -1397,17 +1415,56 @@ router.get('/search', checkAuth(false), async (req, res) => {
         });
         list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
       } else if (order === 'forYou') {
+        // ⚡ OPTIMIZATION: 10-minute server-side cache for forYou base pool.
+        // The score is seeded per-request anyway, so the underlying pool can be cached safely.
+        const now = Date.now();
+        let forYouPool;
+
+        if (_forYouCache && (now - _forYouCacheTs < FOR_YOU_TTL_MS)) {
+          console.log('[VideoCache] Serving forYou pool from cache (no Firestore read).');
+          forYouPool = _forYouCache;
+        } else {
+          console.log('[VideoCache] ForYou cache miss — fetching 200 docs from Firestore.');
+          const snapshot = await db.collection('videos')
+            .orderBy('parsedAt', 'desc')
+            .limit(200)
+            .get();
+
+          let rawPool = [];
+          snapshot.forEach(doc => rawPool.push(doc.data()));
+          rawPool = rawPool.filter(v => v.status !== 'hidden');
+
+          _forYouCache = rawPool;
+          _forYouCacheTs = now;
+          forYouPool = rawPool;
+        }
+
+        list = [...forYouPool]; // shallow copy so per-request sort doesn't mutate the cache
+
+        // Compute forYou scores per-request using seed
         const seedVal = parseInt(req.query.seed) || 0;
         list.forEach(v => {
           let hash = 0;
           for (let i = 0; i < (v.id || '').length; i++) {
-             hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
-             hash |= 0;
+            hash = ((hash << 5) - hash) + v.id.charCodeAt(i);
+            hash |= 0;
           }
-          const currentHour = Math.floor(Date.now() / (1000 * 60 * 60)) + seedVal;
+          const currentHour = Math.floor(now / (1000 * 60 * 60)) + seedVal;
           v.forYouScore = Math.abs(hash * currentHour) % 10000;
         });
         list.sort((a, b) => (b.forYouScore || 0) - (a.forYouScore || 0));
+
+        // Paginate in-memory using lastKey
+        let startIndex = 0;
+        if (lastKey) {
+          const idx = list.findIndex(v => v.id === lastKey);
+          if (idx !== -1) startIndex = idx + 1;
+        }
+        const paginatedList = list.slice(startIndex, startIndex + limitVal);
+        if (startIndex + limitVal < list.length) {
+          nextLastKey = paginatedList[paginatedList.length - 1].id;
+        }
+        list = paginatedList;
       } else {
         list.sort((a, b) => {
           const tA = getParsedAtMs(a.parsedAt);
@@ -1419,50 +1476,53 @@ router.get('/search', checkAuth(false), async (req, res) => {
       list = list.slice(0, limitVal);
     } else {
       if (order === 'trending') {
-        // Fetch top 500 videos by viewsCount to find actual trending content
-        const snapshot = await db.collection('videos')
-          .orderBy('viewsCount', 'desc')
-          .limit(500)
-          .get();
-
-        snapshot.forEach(doc => {
-          list.push(doc.data());
-        });
-
-        // Filter hidden
-        list = list.filter(v => v.status !== 'hidden');
-
-        // Trending = views gained in a time window
-        // Videos added recently get a boost multiplier based on how recent they are
+        // ⚡ OPTIMIZATION: 10-minute server-side cache for trending results.
+        // The 500-doc Firestore read is expensive and trending doesn't change every second.
         const now = Date.now();
-        const DAY_MS = 24 * 60 * 60 * 1000;
+        let sortedTrending;
 
-        list.forEach(v => {
-          const ageMs = now - getParsedAtMs(v.parsedAt);
-          const ageDays = ageMs / DAY_MS;
-          const views = v.viewsCount || 0;
+        if (_trendingCache && (now - _trendingCacheTs < TRENDING_TTL_MS)) {
+          console.log('[VideoCache] Serving trending from cache (no Firestore read).');
+          sortedTrending = _trendingCache;
+        } else {
+          console.log('[VideoCache] Trending cache miss — fetching 500 docs from Firestore.');
+          const snapshot = await db.collection('videos')
+            .orderBy('viewsCount', 'desc')
+            .limit(500)
+            .get();
 
-          // Time-window boost: videos within 7 days get 3x, 30 days get 2x, 90 days get 1.5x, older get 1x
-          let timeBoost = 1.0;
-          if (ageDays <= 7) timeBoost = 3.0;
-          else if (ageDays <= 30) timeBoost = 2.0;
-          else if (ageDays <= 90) timeBoost = 1.5;
+          let rawList = [];
+          snapshot.forEach(doc => rawList.push(doc.data()));
 
-          // trendingScore = views * timeBoost (old videos with very high views can still trend)
-          v.trendingScore = views * timeBoost;
-        });
+          // Filter hidden
+          rawList = rawList.filter(v => v.status !== 'hidden');
 
-        // Sort by trendingScore descending
-        list.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
+          const DAY_MS = 24 * 60 * 60 * 1000;
+          rawList.forEach(v => {
+            const ageMs = now - getParsedAtMs(v.parsedAt);
+            const ageDays = ageMs / DAY_MS;
+            const views = v.viewsCount || 0;
+            let timeBoost = 1.0;
+            if (ageDays <= 7) timeBoost = 3.0;
+            else if (ageDays <= 30) timeBoost = 2.0;
+            else if (ageDays <= 90) timeBoost = 1.5;
+            v.trendingScore = views * timeBoost;
+          });
+          rawList.sort((a, b) => (b.trendingScore || 0) - (a.trendingScore || 0));
 
+          // Store in cache
+          _trendingCache = rawList;
+          _trendingCacheTs = now;
+          sortedTrending = rawList;
+        }
+
+        list = sortedTrending;
 
         // Paginate in-memory using lastKey (document id)
         let startIndex = 0;
         if (lastKey) {
           const idx = list.findIndex(v => v.id === lastKey);
-          if (idx !== -1) {
-            startIndex = idx + 1;
-          }
+          if (idx !== -1) startIndex = idx + 1;
         }
         const paginatedList = list.slice(startIndex, startIndex + limitVal);
         if (startIndex + limitVal < list.length) {

@@ -211,9 +211,28 @@ function updateUserCacheLimit(uid, limitUsage) {
   }
 }
 
+/**
+ * Directly update or insert partial user profile data into in-memory user cache.
+ */
+function updateUserCache(uid, partialData) {
+  if (!uid) return;
+  const cached = userCache.get(uid);
+  if (cached && cached.data) {
+    cached.data = { ...cached.data, ...partialData };
+    cached.timestamp = Date.now();
+  } else {
+    userCache.set(uid, {
+      data: { ...partialData, uid },
+      timestamp: Date.now()
+    });
+  }
+}
+
 module.exports = {
   checkAuth,
   restrictTo,
   clearUserCache,
-  updateUserCacheLimit
+  updateUserCacheLimit,
+  updateUserCache
 };
+

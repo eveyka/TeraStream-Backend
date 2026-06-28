@@ -3,7 +3,7 @@ const router = express.Router();
 const axios = require('axios');
 const crypto = require('crypto');
 const { db, admin } = require('../config/firebase');
-const { checkAuth } = require('../middleware/auth');
+const { checkAuth, updateUserCache } = require('../middleware/auth');
 
 // Helper to parse Firestore Timestamp / serialized Timestamp / string / Date objects
 const parseExpiryDate = (exp) => {
@@ -50,6 +50,7 @@ router.put('/profile', checkAuth(true), async (req, res) => {
   try {
     const userRef = db.collection('users').doc(uid);
     await userRef.update(updates);
+    updateUserCache(uid, updates);
 
     res.json({
       status: 'success',
@@ -75,8 +76,10 @@ router.delete('/profile', checkAuth(true), async (req, res) => {
   }
 
   try {
+    const { clearUserCache } = require('../middleware/auth');
     // Remove from users collection
     await db.collection('users').doc(uid).delete();
+    clearUserCache(uid);
     
     // In production, we'd also delete their auth record using firebase-admin auth.deleteUser(uid)
     res.json({
@@ -130,18 +133,17 @@ router.post('/upgrade-premium', checkAuth(true), async (req, res) => {
     };
 
     // Update user's role to premium and store plan details
-    await userRef.update({
-      role: 'premium',
-      premiumPlan: premiumPlan
-    });
-
-    // Fetch updated profile
-    const updatedDoc = await userRef.get();
+    const updates = { role: 'premium', premiumPlan };
+    await userRef.update(updates);
+    updateUserCache(uid, updates);
     
     res.json({
       status: 'success',
       message: 'Successfully upgraded/extended Premium!',
-      data: updatedDoc.data()
+      data: {
+        ...req.user,
+        ...updates
+      }
     });
   } catch (error) {
     console.error('[Users API] Premium upgrade/extend error:', error.message);
@@ -207,35 +209,41 @@ const DEFAULT_PLANS = [
   }
 ];
 
+// In-memory cache for subscription plans (1 hour TTL)
+let plansCache = null;
+let plansCacheTs = 0;
+const PLANS_CACHE_TTL = 60 * 60 * 1000;
+
+async function getCachedPlans() {
+  const now = Date.now();
+  if (plansCache && (now - plansCacheTs < PLANS_CACHE_TTL)) {
+    return plansCache;
+  }
+  const plansRef = db.collection('plans');
+  const snapshot = await plansRef.get();
+  
+  if (snapshot.empty) {
+    const batchPromises = DEFAULT_PLANS.map(async (plan) => {
+      await plansRef.doc(plan.id).set(plan);
+    });
+    await Promise.all(batchPromises);
+    plansCache = DEFAULT_PLANS;
+  } else {
+    const plans = [];
+    snapshot.forEach(doc => plans.push(doc.data()));
+    const orderMap = { weekly: 1, pro: 2, lifetime: 3 };
+    plans.sort((a, b) => (orderMap[a.id] || 99) - (orderMap[b.id] || 99));
+    plansCache = plans;
+  }
+  plansCacheTs = now;
+  return plansCache;
+}
+
 // 5. GET /api/users/plans
 // Fetch current premium pricing plans
 router.get('/plans', checkAuth(false), async (req, res) => {
   try {
-    const plansRef = db.collection('plans');
-    const snapshot = await plansRef.get();
-    
-    if (snapshot.empty) {
-      // Seed default plans into DB
-      const batchPromises = DEFAULT_PLANS.map(async (plan) => {
-        await plansRef.doc(plan.id).set(plan);
-      });
-      await Promise.all(batchPromises);
-      
-      return res.json({
-        status: 'success',
-        data: DEFAULT_PLANS
-      });
-    }
-    
-    const plans = [];
-    snapshot.forEach(doc => {
-      plans.push(doc.data());
-    });
-    
-    // Sort plans: weekly, pro, lifetime
-    const orderMap = { weekly: 1, pro: 2, lifetime: 3 };
-    plans.sort((a, b) => (orderMap[a.id] || 99) - (orderMap[b.id] || 99));
-
+    const plans = await getCachedPlans();
     res.json({
       status: 'success',
       data: plans
@@ -255,12 +263,11 @@ router.post('/create-order', checkAuth(true), async (req, res) => {
   }
 
   try {
-    // Fetch plan details from plans database
-    const planDoc = await db.collection('plans').doc(planId).get();
-    if (!planDoc.exists) {
+    const plans = await getCachedPlans();
+    const plan = plans.find(p => p.id === planId);
+    if (!plan) {
       return res.status(404).json({ status: 'error', message: 'Selected plan not found.' });
     }
-    const plan = planDoc.data();
 
     // Verify key configuration
     if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
@@ -307,12 +314,11 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
   }
 
   try {
-    // Fetch plan details from plans database
-    const planDoc = await db.collection('plans').doc(planId).get();
-    if (!planDoc.exists) {
+    const plans = await getCachedPlans();
+    const plan = plans.find(p => p.id === planId);
+    if (!plan) {
       return res.status(404).json({ status: 'error', message: 'Selected plan not found.' });
     }
-    const plan = planDoc.data();
 
     // Verify key configuration
     if (!process.env.RAZORPAY_KEY_SECRET) {
@@ -359,18 +365,17 @@ router.post('/verify-payment', checkAuth(true), async (req, res) => {
     };
 
     // Update user's role to premium and store plan details
-    await userRef.update({
-      role: 'premium',
-      premiumPlan: premiumPlan
-    });
+    const updates = { role: 'premium', premiumPlan };
+    await userRef.update(updates);
+    updateUserCache(uid, updates);
 
-    // Fetch updated profile
-    const updatedDoc = await userRef.get();
-    
     res.json({
       status: 'success',
       message: 'Payment verified and upgraded to Premium successfully!',
-      data: updatedDoc.data()
+      data: {
+        ...req.user,
+        ...updates
+      }
     });
   } catch (error) {
     console.error('[Payments API] Razorpay payment verification error:', error.message);
@@ -411,13 +416,7 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
 
   try {
     const userRef = db.collection('users').doc(uid);
-    const userDoc = await userRef.get();
-    
-    if (!userDoc.exists) {
-      return res.status(404).json({ status: 'error', message: 'User profile not found.' });
-    }
-
-    const userData = userDoc.data();
+    const userData = req.user;
     const currentCoins = userData.coins || 0;
 
     if (currentCoins < requiredCoins) {
@@ -452,10 +451,14 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
 
     // Deduct coins and update premium state
     const newCoins = currentCoins - requiredCoins;
-    await userRef.update({
+    const updates = {
       role: 'premium',
       coins: newCoins,
-      premiumPlan: premiumPlan,
+      premiumPlan: premiumPlan
+    };
+
+    await userRef.update({
+      ...updates,
       coinHistory: admin.firestore.FieldValue.arrayUnion({
         type: 'claim',
         amount: requiredCoins,
@@ -463,13 +466,15 @@ router.post('/claim-premium', checkAuth(true), async (req, res) => {
         timestamp: new Date()
       })
     });
-
-    const updatedDoc = await userRef.get();
+    updateUserCache(uid, updates);
 
     res.json({
       status: 'success',
       message: `Successfully claimed ${planName}!`,
-      data: updatedDoc.data()
+      data: {
+        ...userData,
+        ...updates
+      }
     });
   } catch (error) {
     console.error('[Users API] Premium claim error:', error.message);
@@ -488,13 +493,7 @@ router.post('/claim-ad-reward', checkAuth(true), async (req, res) => {
 
   try {
     const userRef = db.collection('users').doc(uid);
-    const userDoc = await userRef.get();
-    
-    if (!userDoc.exists) {
-      return res.status(404).json({ status: 'error', message: 'User profile not found.' });
-    }
-
-    const userData = userDoc.data();
+    const userData = req.user;
     
     // Cooldown check (prevent spamming: 1 ad watch every 10 seconds minimum)
     const now = Date.now();
@@ -536,6 +535,7 @@ router.post('/claim-ad-reward', checkAuth(true), async (req, res) => {
     }
 
     await userRef.update(updates);
+    updateUserCache(uid, updates);
 
     res.json({
       status: 'success',
