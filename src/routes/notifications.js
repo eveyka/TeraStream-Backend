@@ -31,20 +31,33 @@ const DEFAULT_NOTIFICATIONS = [
   }
 ];
 
+// Server-side in-memory cache for notifications (10 min TTL)
+let _notificationsSnapshotCache = null;
+let _notificationsCacheTs = 0;
+const NOTIF_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
 // 1. GET /api/notifications
 // Fetch updates, alerts, and news based on user role
 router.get('/', checkAuth(false), async (req, res) => {
   const role = req.user ? req.user.role : 'guest';
 
   try {
-    const notificationsRef = db.collection('notifications');
-    // ONLY fetch notifications created by the admin
-    const snapshot = await notificationsRef.where('byAdmin', '==', true).get();
+    const now = Date.now();
+    let docs = [];
+
+    if (_notificationsSnapshotCache && (now - _notificationsCacheTs < NOTIF_TTL_MS)) {
+      docs = _notificationsSnapshotCache;
+    } else {
+      const notificationsRef = db.collection('notifications');
+      const snapshot = await notificationsRef.where('byAdmin', '==', true).get();
+      docs = snapshot.docs.map(doc => doc.data());
+      _notificationsSnapshotCache = docs;
+      _notificationsCacheTs = now;
+    }
 
     const notifications = [];
 
-    snapshot.forEach(doc => {
-      const n = doc.data();
+    docs.forEach(n => {
       // Filter based on user role
       if (n.targetRole === 'all') {
         notifications.push(n);
