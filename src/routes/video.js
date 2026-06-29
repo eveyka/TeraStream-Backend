@@ -180,11 +180,20 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     return a;
   }
 
+  const isPremiumCookie = (c) => {
+    if (!c) return false;
+    if (c.isPremium === true || c.premium === true) return true;
+    const tierVal = String(c.tier || c.cookieType || c.type || c.cookie_type || '').trim().toLowerCase();
+    if (tierVal === 'premium') return true;
+    const nameVal = String(c.name || c.serverName || '').trim().toLowerCase();
+    return nameVal.includes('premium');
+  };
+
   // ── Build candidate pools: ALL premium cookies shuffled → then normal cookies shuffled ──
   // Premium cookies are ALWAYS tried first (with true random rotation among them).
   // Normal cookies serve as fallback ONLY when every premium cookie has failed.
-  const premiumPool = shufflePool(activeCookies.filter(c => (c.tier || c.cookieType || 'normal') === 'premium'));
-  const normalPool  = shufflePool(activeCookies.filter(c => (c.tier || c.cookieType || 'normal') !== 'premium'));
+  const premiumPool = shufflePool(activeCookies.filter(isPremiumCookie));
+  const normalPool  = shufflePool(activeCookies.filter(c => !isPremiumCookie(c)));
 
   let candidates = [...premiumPool, ...normalPool];
 
@@ -195,14 +204,14 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     if (filtered.length > 0) candidates = filtered;
   }
 
-  const premiumCandidates = candidates.filter(c => (c.tier || c.cookieType || 'normal') === 'premium');
-  const normalCandidates  = candidates.filter(c => (c.tier || c.cookieType || 'normal') !== 'premium');
+  const premiumCandidates = candidates.filter(isPremiumCookie);
+  const normalCandidates  = candidates.filter(c => !isPremiumCookie(c));
 
   let lastError = new Error("No active cookies succeeded to parse the link.");
 
   // ── Shared helpers ─────────────────────────────────────────────────────────
   const tryCookie = async (selectedCookie, label) => {
-    const isPremium = (selectedCookie.tier || selectedCookie.cookieType || 'normal') === 'premium';
+    const isPremium = isPremiumCookie(selectedCookie);
     const srvName   = selectedCookie.serverName || selectedCookie.name || 'Server 01';
     console.log(`[Cookies] ${label} | ${isPremium ? 'PREMIUM' : 'normal'} | cookie "${selectedCookie.name}" | server "${srvName}" | fails: ${selectedCookie.failCount || 0}`);
 
@@ -516,7 +525,8 @@ router.get('/stream', async (req, res) => {
       // On-the-fly resolution from Raw URL if dlink is not present in token
       if (!dlink && rawUrl) {
         console.log(`[Video Proxy] Resolving raw URL on-the-fly: ${rawUrl}`);
-        const resolved = await parseWithCookieRotation(rawUrl, ndus, req.user);
+        const customCookie = req.headers['x-terabox-cookie'] || null;
+        const resolved = await parseWithCookieRotation(rawUrl, customCookie, req.user);
         dlink = resolved.parsedData.dlink;
         ndus = resolved.activeCookie || ndus;
       }
@@ -1695,11 +1705,10 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
     }
 
     const videoData = videoDoc.data();
-    const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-    const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || DEFAULT_NDUS || '';
+    const customCookie = req.headers['x-terabox-cookie'] || null;
 
     console.log(`[HLS Playlist] Resolving fresh link...`);
-    const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+    const resolved = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
     const freshParsed = resolved.parsedData;
     const activeCookie = resolved.activeCookie;
 
@@ -1722,12 +1731,10 @@ router.get('/hls/playlist', checkAuth(false), async (req, res) => {
       const videoDoc = await docRef.get();
       if (videoDoc.exists) {
         const videoData = videoDoc.data();
-        
-        const systemNdus = await selectActiveCookie(req.user, { isPaste: false });
-        const activeNdus = req.headers['x-terabox-cookie'] || systemNdus || '';
+        const customCookie = req.headers['x-terabox-cookie'] || null;
         
         // Dynamically resolve fallback stream URL on-the-fly
-        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, activeNdus);
+        const { parsedData: freshParsed, activeCookie } = await parseWithCookieRotation(videoData.rawUrl || videoData.shortUrl, customCookie, req.user);
 
         const host = req.get('host');
         const protocol = getProtocol(req);

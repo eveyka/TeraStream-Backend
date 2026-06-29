@@ -46,6 +46,15 @@ async function getActiveCookies() {
   }
 }
 
+function isPremiumCookie(c) {
+  if (!c) return false;
+  if (c.isPremium === true || c.premium === true) return true;
+  const tierVal = String(c.tier || c.cookieType || c.type || c.cookie_type || '').trim().toLowerCase();
+  if (tierVal === 'premium') return true;
+  const nameVal = String(c.name || c.serverName || '').trim().toLowerCase();
+  return nameVal.includes('premium');
+}
+
 /**
  * Get active cookies filtered by tier.
  * Cookies without a 'tier' field default to 'normal' (backward compatible).
@@ -53,7 +62,11 @@ async function getActiveCookies() {
  */
 async function getCookiesByTier(tier) {
   const all = await getActiveCookies();
-  return all.filter(c => c.status === 'active' && (c.tier || c.cookieType || 'normal') === tier);
+  return all.filter(c => {
+    if (c.status !== 'active') return false;
+    const isPrem = isPremiumCookie(c);
+    return tier === 'premium' ? isPrem : !isPrem;
+  });
 }
 
 /**
