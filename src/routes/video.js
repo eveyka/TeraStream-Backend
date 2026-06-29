@@ -24,13 +24,32 @@ let _forYouCache = null;
 let _forYouCacheTs = 0;
 const FOR_YOU_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
+// Single Video Doc In-Memory Cache (15 min TTL) to save Firestore reads on repeat stream/download requests
+const _videoDocCache = new Map();
+const VIDEO_DOC_TTL_MS = 15 * 60 * 1000;
+
+function getCachedVideoDoc(videoId) {
+  if (!_videoDocCache.has(videoId)) return null;
+  const entry = _videoDocCache.get(videoId);
+  if (Date.now() - entry.ts > VIDEO_DOC_TTL_MS) {
+    _videoDocCache.delete(videoId);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedVideoDoc(videoId, data) {
+  _videoDocCache.set(videoId, { data, ts: Date.now() });
+}
+
 /** Invalidate both listing caches (call after video add/hide/update). */
 function clearVideoListCache() {
   _trendingCache = null;
   _trendingCacheTs = 0;
   _forYouCache = null;
   _forYouCacheTs = 0;
-  console.log('[VideoCache] Trending + ForYou caches cleared.');
+  _videoDocCache.clear();
+  console.log('[VideoCache] Trending, ForYou & VideoDoc caches cleared.');
 }
 module.exports = module.exports || {};
 
@@ -1088,18 +1107,20 @@ router.post('/download', checkAuth(false), async (req, res) => {
       videoData.downloadsCount = currentDownloads + 1;
     }
 
-    // Track download record
+    // Track download record (only for authenticated users to save Firestore reads/writes)
     const uid = req.user ? req.user.uid : 'guest';
     const downloadId = `dl_${Date.now()}`;
     
-    await db.collection('downloads').doc(downloadId).set({
-      id: downloadId,
-      uid: uid !== 'guest' ? uid : null,
-      videoId,
-      status: 'completed', // immediately marked as completed for direct downloads
-      progress: 100,
-      downloadedAt: new Date()
-    });
+    if (uid !== 'guest') {
+      await db.collection('downloads').doc(downloadId).set({
+        id: downloadId,
+        uid: uid,
+        videoId,
+        status: 'completed', // immediately marked as completed for direct downloads
+        progress: 100,
+        downloadedAt: new Date()
+      });
+    }
 
     // Update user statistics if registered
     if (uid !== 'guest' && req.user) {

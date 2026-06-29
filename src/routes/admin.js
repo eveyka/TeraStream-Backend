@@ -197,12 +197,8 @@ router.get('/stats', async (req, res) => {
           totalRevenue += parseFloat(data.developerPlan.pricePaid) || 0;
         }
       });
-      if (totalDownloads === 0) {
-        try {
-          const dlSnapshot = await db.collection('downloads').get();
-          totalDownloads = dlSnapshot.size;
-        } catch (_) {}
-      }
+      // Note: Full collection scan of downloads is disabled to prevent huge Firestore reads.
+      // Downloads count is maintained via aggregated stats/global document.
       // Seed aggregated doc non-blocking for future requests
       db.collection('stats').doc('global').set(
         { totalUsers, totalStreams, totalDownloads, totalRevenue }, { merge: true }
