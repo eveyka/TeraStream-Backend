@@ -12,6 +12,7 @@ const { checkAuth, updateUserCache } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache, incrementGlobalStats } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
+const diskwala = require('../utils/diskwala');
 
 // ─── Server-level result caches (reduces repeated expensive Firestore reads) ───
 // Trending cache — 100-doc fetch, valid for 24 hours (refreshes once a day)
@@ -321,6 +322,30 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   
   if (!url) {
     return res.status(400).json({ status: 'error', message: 'Share URL is required.' });
+  }
+
+  // ⚡ DISKWALA UNIFIED SUPPORT
+  if (diskwala.isDiskwalaUrl(url)) {
+    try {
+      const parsed = await diskwala.parseDiskwalaUrl(url);
+      return res.json({
+        status: 'success',
+        data: {
+          videoId: parsed.videoId,
+          title: parsed.title,
+          size: parsed.size,
+          sizeFormatted: parsed.sizeFormatted,
+          thumbnail: parsed.thumbnail,
+          streamUrl: parsed.streamUrl,
+          fastStreamUrl: parsed.fastStreamUrl,
+          downloadUrl: parsed.streamUrl,
+          resolutions: parsed.resolutions,
+          provider: 'diskwala'
+        }
+      });
+    } catch (err) {
+      return res.status(500).json({ status: 'error', message: err.message || 'Failed to parse Diskwala link' });
+    }
   }
 
   const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
