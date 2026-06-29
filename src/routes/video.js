@@ -12,7 +12,6 @@ const { checkAuth, updateUserCache } = require('../middleware/auth');
 const { selectActiveCookie, getSystemNdusCookie, getActiveCookies, selectCookieForUser, getCookiesByTier, clearCookieCache, incrementGlobalStats } = require('./admin');
 const { fileExistsInR2, uploadFromUrlToR2, getFileStreamFromR2, getR2PublicUrl } = require('../utils/r2');
 const { checkLimit, incrementLimit } = require('../utils/limits');
-const diskwala = require('../utils/diskwala');
 
 // ─── Server-level result caches (reduces repeated expensive Firestore reads) ───
 // Trending cache — 100-doc fetch, valid for 24 hours (refreshes once a day)
@@ -88,9 +87,6 @@ function getRefererForUrl(targetUrl) {
   try {
     const parsed = new URL(targetUrl);
     const hostname = parsed.hostname;
-    if (hostname.includes('diskwala.com') || hostname.includes('diskwala')) {
-      return 'https://www.diskwala.com/';
-    }
     if (hostname.includes('1024tera.com')) {
       return 'https://www.1024tera.com/';
     }
@@ -327,39 +323,6 @@ router.post('/parse', checkAuth(false), async (req, res) => {
     return res.status(400).json({ status: 'error', message: 'Share URL is required.' });
   }
 
-  // ⚡ DISKWALA UNIFIED SUPPORT
-  if (diskwala.isDiskwalaUrl(url)) {
-    try {
-      const host = req.get('host');
-      const protocol = getProtocol(req);
-      const parsed = await diskwala.parseDiskwalaUrl(url, protocol, host);
-      const vId = parsed.videoId;
-      return res.json({
-        status: 'success',
-        data: {
-          id: vId,
-          videoId: vId,
-          fs_id: vId,
-          shortUrl: vId,
-          rawUrl: url,
-          title: parsed.title,
-          size: parsed.sizeFormatted || String(parsed.size),
-          sizeFormatted: parsed.sizeFormatted,
-          thumbnail: parsed.thumbnail,
-          dlink: parsed.streamUrl,
-          streamUrl: parsed.streamUrl,
-          fastStreamUrl: parsed.fastStreamUrl,
-          downloadUrl: parsed.streamUrl,
-          proxyUrl: parsed.streamUrl,
-          resolutions: parsed.resolutions,
-          provider: 'diskwala'
-        }
-      });
-    } catch (err) {
-      return res.status(500).json({ status: 'error', message: err.message || 'Failed to parse Diskwala link' });
-    }
-  }
-
   const customCookie = userNdus || req.headers['x-terabox-cookie'] || null;
 
   try {
@@ -594,27 +557,21 @@ router.get('/stream', async (req, res) => {
 
   const clientRange = req.headers.get ? req.headers.get('Range') : req.headers['range'];
   
-  const isDiskwala = dlink.includes('diskwala.com') || dlink.includes('diskwala');
+  // Super advanced proxy: Simulate a real Chrome user browser
   const refererUrl = getRefererForUrl(dlink);
   const headers = {
-    'User-Agent': isDiskwala 
-      ? 'Mozilla/5.0 (Linux; Android 13; SM-G998B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Mobile Safari/537.36'
-      : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Accept': '*/*',
     'Accept-Language': 'en-US,en;q=0.9',
     'Connection': 'keep-alive',
+    'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    'Sec-Ch-Ua-Mobile': '?0',
+    'Sec-Ch-Ua-Platform': '"Windows"',
+    'Sec-Fetch-Dest': 'video',
+    'Sec-Fetch-Mode': 'no-cors',
+    'Sec-Fetch-Site': 'cross-site',
     'Referer': refererUrl
   };
-  if (isDiskwala) {
-    headers['Origin'] = 'https://www.diskwala.com';
-  } else {
-    headers['Sec-Ch-Ua'] = '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"';
-    headers['Sec-Ch-Ua-Mobile'] = '?0';
-    headers['Sec-Ch-Ua-Platform'] = '"Windows"';
-    headers['Sec-Fetch-Dest'] = 'video';
-    headers['Sec-Fetch-Mode'] = 'no-cors';
-    headers['Sec-Fetch-Site'] = 'cross-site';
-  }
 
   if (ndus) {
     headers['Cookie'] = `ndus=${ndus}; lang=en;`;
@@ -1318,35 +1275,6 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const docRef = db.collection('videos').doc(id);
     const doc = await docRef.get();
     if (!doc.exists) {
-      if (id.length === 24 || diskwala.extractDiskwalaFileId(id)) {
-        try {
-          const diskwalaUrl = `https://www.diskwala.com/app/${id}`;
-          const host = req.get('host');
-          const protocol = getProtocol(req);
-          const parsed = await diskwala.parseDiskwalaUrl(diskwalaUrl, protocol, host);
-          return res.json({
-            status: 'success',
-            data: {
-              id: parsed.videoId,
-              videoId: parsed.videoId,
-              fs_id: parsed.videoId,
-              shortUrl: parsed.videoId,
-              rawUrl: diskwalaUrl,
-              title: parsed.title,
-              size: parsed.sizeFormatted || String(parsed.size),
-              sizeFormatted: parsed.sizeFormatted,
-              thumbnail: parsed.thumbnail,
-              dlink: parsed.streamUrl,
-              streamUrl: parsed.streamUrl,
-              fastStreamUrl: parsed.streamUrl,
-              downloadUrl: parsed.streamUrl,
-              proxyUrl: parsed.streamUrl,
-              resolutions: parsed.resolutions,
-              provider: 'diskwala'
-            }
-          });
-        } catch (e) {}
-      }
       return res.status(404).json({ status: 'error', message: 'Video details not found' });
     }
 
