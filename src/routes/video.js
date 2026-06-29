@@ -88,6 +88,9 @@ function getRefererForUrl(targetUrl) {
   try {
     const parsed = new URL(targetUrl);
     const hostname = parsed.hostname;
+    if (hostname.includes('diskwala.com') || hostname.includes('diskwala')) {
+      return 'https://www.diskwala.com/';
+    }
     if (hostname.includes('1024tera.com')) {
       return 'https://www.1024tera.com/';
     }
@@ -327,7 +330,9 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   // ⚡ DISKWALA UNIFIED SUPPORT
   if (diskwala.isDiskwalaUrl(url)) {
     try {
-      const parsed = await diskwala.parseDiskwalaUrl(url);
+      const host = req.get('host');
+      const protocol = getProtocol(req);
+      const parsed = await diskwala.parseDiskwalaUrl(url, protocol, host);
       const vId = parsed.videoId;
       return res.json({
         status: 'success',
@@ -1310,7 +1315,9 @@ router.get('/details', checkAuth(false), async (req, res) => {
       if (id.length === 24 || diskwala.extractDiskwalaFileId(id)) {
         try {
           const diskwalaUrl = `https://www.diskwala.com/app/${id}`;
-          const parsed = await diskwala.parseDiskwalaUrl(diskwalaUrl);
+          const host = req.get('host');
+          const protocol = getProtocol(req);
+          const parsed = await diskwala.parseDiskwalaUrl(diskwalaUrl, protocol, host);
           return res.json({
             status: 'success',
             data: {

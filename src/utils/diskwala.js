@@ -141,7 +141,7 @@ async function getAppicryptHeaders(method, urlPath, params, body) {
   };
 }
 
-async function parseDiskwalaUrl(rawUrl) {
+async function parseDiskwalaUrl(rawUrl, protocol, host) {
   const fileId = extractDiskwalaFileId(rawUrl);
   if (!fileId) throw new Error('Invalid Diskwala link: File ID could not be extracted.');
 
@@ -174,7 +174,16 @@ async function parseDiskwalaUrl(rawUrl) {
     console.warn('[Diskwala] /file/temp_info fetch note:', e.message);
   }
 
-  const streamUrl = `https://tn1.diskwala.com/stream/${fileId}.mp4`;
+  const rawCdnUrl = `https://tn1.diskwala.com/stream/${fileId}.mp4`;
+  let streamUrl = rawCdnUrl;
+
+  if (protocol && host) {
+    const { encryptStreamToken } = require('./terabox');
+    const tokenPayload = JSON.stringify({ dlink: rawCdnUrl, videoId: fileId, rawUrl });
+    const token = encryptStreamToken(tokenPayload);
+    const cleanTitle = (fileInfo.name || 'video.mp4').replace(/[^\w\s\-\.]/g, '').replace(/\s+/g, '-');
+    streamUrl = `${protocol}://${host}/api/video/stream?token=${encodeURIComponent(token)}&file_name=${encodeURIComponent(cleanTitle)}`;
+  }
 
   return {
     success: true,
