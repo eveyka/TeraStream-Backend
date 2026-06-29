@@ -594,21 +594,27 @@ router.get('/stream', async (req, res) => {
 
   const clientRange = req.headers.get ? req.headers.get('Range') : req.headers['range'];
   
-  // Super advanced proxy: Simulate a real Chrome user browser
+  const isDiskwala = dlink.includes('diskwala.com') || dlink.includes('diskwala');
   const refererUrl = getRefererForUrl(dlink);
   const headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'User-Agent': isDiskwala 
+      ? 'Mozilla/5.0 (Linux; Android 13; SM-G998B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/112.0.0.0 Mobile Safari/537.36'
+      : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Accept': '*/*',
     'Accept-Language': 'en-US,en;q=0.9',
     'Connection': 'keep-alive',
-    'Sec-Ch-Ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
-    'Sec-Ch-Ua-Mobile': '?0',
-    'Sec-Ch-Ua-Platform': '"Windows"',
-    'Sec-Fetch-Dest': 'video',
-    'Sec-Fetch-Mode': 'no-cors',
-    'Sec-Fetch-Site': 'cross-site',
     'Referer': refererUrl
   };
+  if (isDiskwala) {
+    headers['Origin'] = 'https://www.diskwala.com';
+  } else {
+    headers['Sec-Ch-Ua'] = '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"';
+    headers['Sec-Ch-Ua-Mobile'] = '?0';
+    headers['Sec-Ch-Ua-Platform'] = '"Windows"';
+    headers['Sec-Fetch-Dest'] = 'video';
+    headers['Sec-Fetch-Mode'] = 'no-cors';
+    headers['Sec-Fetch-Site'] = 'cross-site';
+  }
 
   if (ndus) {
     headers['Cookie'] = `ndus=${ndus}; lang=en;`;
