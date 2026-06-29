@@ -328,17 +328,24 @@ router.post('/parse', checkAuth(false), async (req, res) => {
   if (diskwala.isDiskwalaUrl(url)) {
     try {
       const parsed = await diskwala.parseDiskwalaUrl(url);
+      const vId = parsed.videoId;
       return res.json({
         status: 'success',
         data: {
-          videoId: parsed.videoId,
+          id: vId,
+          videoId: vId,
+          fs_id: vId,
+          shortUrl: vId,
+          rawUrl: url,
           title: parsed.title,
           size: parsed.size,
           sizeFormatted: parsed.sizeFormatted,
           thumbnail: parsed.thumbnail,
+          dlink: parsed.streamUrl,
           streamUrl: parsed.streamUrl,
           fastStreamUrl: parsed.fastStreamUrl,
           downloadUrl: parsed.streamUrl,
+          proxyUrl: parsed.streamUrl,
           resolutions: parsed.resolutions,
           provider: 'diskwala'
         }
@@ -1300,6 +1307,33 @@ router.get('/details', checkAuth(false), async (req, res) => {
     const docRef = db.collection('videos').doc(id);
     const doc = await docRef.get();
     if (!doc.exists) {
+      if (id.length === 24 || diskwala.extractDiskwalaFileId(id)) {
+        try {
+          const diskwalaUrl = `https://www.diskwala.com/app/${id}`;
+          const parsed = await diskwala.parseDiskwalaUrl(diskwalaUrl);
+          return res.json({
+            status: 'success',
+            data: {
+              id: parsed.videoId,
+              videoId: parsed.videoId,
+              fs_id: parsed.videoId,
+              shortUrl: parsed.videoId,
+              rawUrl: diskwalaUrl,
+              title: parsed.title,
+              size: parsed.size,
+              sizeFormatted: parsed.sizeFormatted,
+              thumbnail: parsed.thumbnail,
+              dlink: parsed.streamUrl,
+              streamUrl: parsed.streamUrl,
+              fastStreamUrl: parsed.streamUrl,
+              downloadUrl: parsed.streamUrl,
+              proxyUrl: parsed.streamUrl,
+              resolutions: parsed.resolutions,
+              provider: 'diskwala'
+            }
+          });
+        } catch (e) {}
+      }
       return res.status(404).json({ status: 'error', message: 'Video details not found' });
     }
 
