@@ -327,7 +327,7 @@ router.post('/parse', checkAuth(false), async (req, res) => {
 
   try {
     const workerUrl = selectWorkerUrl();
-    const { parsedData, activeCookie } = await parseWithCookieRotation(url, customCookie, req.user, { isPaste: true, workerUrl });
+    const { parsedData, activeCookie, activeCookieServerName } = await parseWithCookieRotation(url, customCookie, req.user, { isPaste: true, workerUrl });
     const videoId = getVideoId(parsedData.fs_id, parsedData.shortUrl);
 
     // Limit check
@@ -379,7 +379,8 @@ router.post('/parse', checkAuth(false), async (req, res) => {
         streamUrl: proxyStreamUrl,
         hlsMasterUrl: hlsMasterUrl,
         dlink: parsedData.dlink || downloadLink,
-        activeCookie: activeCookie
+        activeCookie: activeCookie,
+        activeCookieServerName: activeCookieServerName || "Server 01"
       }
     });
   } catch (error) {
