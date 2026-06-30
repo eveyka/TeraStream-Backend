@@ -385,31 +385,6 @@ router.post('/parse', checkAuth(false), async (req, res) => {
       downloadLink = `${protocol}://${host}/api/video/stream?token=${encodeURIComponent(token)}&file_name=${fileName}&download=true`;
     }
 
-    // Save to Firestore if it doesn't exist yet so that HLS, details, refresh, and speed-up / cookie rotation work seamlessly
-    const videoRef = db.collection('videos').doc(videoId);
-    const videoDoc = await videoRef.get();
-    if (!videoDoc.exists) {
-      const videoCache = {
-        id: videoId,
-        shortUrl: parsedData.shortUrl || "",
-        rawUrl: url,
-        fs_id: parsedData.fs_id || "",
-        title: parsedData.title || "Untitled Video",
-        size: parsedData.size || "",
-        thumbnail: finalThumbnailUrl,
-        parsedAt: new Date(),
-        viewsCount: 0, // Will be incremented when played (e.g. after 2s of playback via POST /play)
-        downloadsCount: 0,
-        likesCount: 0,
-        isFeatured: false,
-        isNew: true, // Mark it new so it can award coins on play
-        addedBy: (req.user && req.user.uid !== 'guest') ? req.user.uid : null
-      };
-      await videoRef.set(videoCache);
-      console.log(`[Parse API] Registered video ${videoId} in Firestore on parse.`);
-      clearVideoListCache();
-    }
-
     res.json({
       status: 'success',
       data: {
