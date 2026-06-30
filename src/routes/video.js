@@ -245,10 +245,15 @@ async function parseWithCookieRotation(url, reqCookie = null, user = null, optio
     }).then(() => clearCookieCache())
       .catch(e => console.error(`[Cookies] Success update failed for "${selectedCookie.name}":`, e.message));
 
+    // If cache was hit, use the cookie that actually resolved it
+    const actualCookieVal = parsedData.activeCookie || selectedCookie.value;
+    const matchedCookie = activeCookies.find(c => c.value === actualCookieVal);
+    const actualSrvName = matchedCookie ? (matchedCookie.serverName || matchedCookie.name) : srvName;
+
     return {
       parsedData,
-      activeCookie: selectedCookie.value,
-      activeCookieServerName: srvName
+      activeCookie: actualCookieVal,
+      activeCookieServerName: actualSrvName || "Server 01"
     };
   };
 
@@ -1335,7 +1340,7 @@ router.get('/details', checkAuth(false), async (req, res) => {
       });
       freshParsed = resolved.parsedData;
       freshDlink = freshParsed.dlink || "";
-      resolvedCookie = resolved.activeCookie || activeNdus;
+      resolvedCookie = resolved.activeCookie || customCookie || '';
       activeCookieServerName = resolved.activeCookieServerName || "Server 01";
     } catch (parseErr) {
       console.warn(`[Details API] Failed to pre-resolve direct link for video ${id}:`, parseErr.message);

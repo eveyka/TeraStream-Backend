@@ -525,6 +525,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
 
   if (resolvedResult) {
     const result = resolvedResult;
+    result.activeCookie = ndus;
     // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
     if (!result.sign) {
       try {
@@ -554,6 +555,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   if (metadata) {
     try {
       const strat2Result = await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      strat2Result.activeCookie = ndus;
       if (strat2Result.dlink) {
         dlinkCache.set(cacheKey, { data: strat2Result, expiry: Date.now() + DLINK_TTL_MS });
       }
@@ -572,6 +574,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
       metadataCache.set(cacheKey, { data: cacheData, expiry: Date.now() + 60 * 60 * 1000 });
 
       const strat2bResult = await resolveLocalMetadataDlink(metadata, ndus, customProxy, UA, cookieStr, sharePage, shorturl);
+      strat2bResult.activeCookie = ndus;
       if (strat2bResult.dlink) {
         dlinkCache.set(cacheKey, { data: strat2bResult, expiry: Date.now() + DLINK_TTL_MS });
       }
@@ -586,6 +589,7 @@ async function parseTeraBoxLink(shareUrl, ndus, options = {}) {
   console.log(`[Parser] Trying legacy proxy fallback...`);
   try {
     const result = await resolveWithLegacyProxy(shorturl, ndus);
+    result.activeCookie = ndus;
     
     // Merge sign and timestamp from locally parsed metadata if available (required for HLS streaming)
     if (metadata) {
